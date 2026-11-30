@@ -14,9 +14,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"tailscale.com/envknob"
-	"tailscale.com/tsnet"
 )
 
 func main() {
@@ -76,20 +73,12 @@ func run(ctx context.Context, c config, emit func(any) error) (result error) {
 	if err != nil {
 		return err
 	}
-	// Do not inherit enrollment settings from another VPN instance.
-	for _, variable := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TSNET_FORCE_LOGIN"} {
-		envknob.Setenv(variable, "")
-	}
-	envknob.SetNoLogsNoSupport()
 	adapter, err := openAdapter(c.Adapter, c.prefix)
 	if err != nil {
 		return err
 	}
 	defer adapter.close()
-	srv := &tsnet.Server{
-		Dir: c.StateDirectory, Hostname: c.Hostname, ControlURL: c.ControlURL,
-		AuthKey: key, Tun: adapter.device, UserLogf: func(string, ...any) {},
-	}
+	srv := newNode(c, key, adapter.device)
 	defer srv.Close()
 	defer func() { result = errors.Join(result, adapter.clear()) }()
 	if err := emit(map[string]any{"version": 1, "event": "connecting", "adapter": c.Adapter}); err != nil {

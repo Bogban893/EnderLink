@@ -46,3 +46,22 @@ jobs:
         with:
           name: enderlink-network-${{ matrix.target }}
           path: network-helper/build/${{ matrix.target }}/
+
+  headscale-integration:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: network-helper
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: network-helper/go.sum
+      - name: Fetch pinned Headscale fixture
+        shell: bash
+        run: |
+          fixture="$(bash scripts/fetch-headscale.sh)"
+          printf 'ENDERLINK_HEADSCALE_BINARY=%s\n' "$fixture" >> "$GITHUB_ENV"
+      - name: Check real Headscale and private DERP
+        run: go test -race -tags integration -run TestHeadscaleCompatibility -v -timeout 120s .
