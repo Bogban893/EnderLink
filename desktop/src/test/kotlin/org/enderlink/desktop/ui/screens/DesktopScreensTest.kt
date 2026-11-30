@@ -1,6 +1,7 @@
 package org.enderlink.desktop.ui.screens
 
 import org.enderlink.desktop.i18n.messages
+import org.enderlink.desktop.ui.components.scroll
 import java.awt.Component
 import java.awt.Container
 import javax.swing.JButton
@@ -13,6 +14,34 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class DesktopScreensTest {
+    @Test
+    fun `narrow pages can scroll to their rightmost buttons and hide the scrollbar when widened`() = onEdt {
+        val pages = listOf(
+            HomeScreen({}, {}, {}, {}).panel,
+            SendScreen({}, {}, {}).panel,
+            ReceiveScreen({}, {}, {}, {}).panel,
+            ServerScreen({}, {}, {}, {}).panel,
+            FriendsScreen({}, {}, {}, {}).panel,
+        )
+        for (page in pages) {
+            val pane = scroll(page)
+            pane.setSize(450, 350)
+            pane.layoutTree()
+            assertTrue(pane.horizontalScrollBar.isVisible, "A narrow page must offer horizontal scrolling")
+            val rightmost = page.descendants().filterIsInstance<JButton>().filter { it.isVisible }
+                .map { SwingUtilities.convertRectangle(it.parent, it.bounds, page) }
+                .maxBy { it.x + it.width }
+            assertTrue(rightmost.x + rightmost.width > pane.viewport.extentSize.width)
+            pane.horizontalScrollBar.value = pane.horizontalScrollBar.maximum - pane.horizontalScrollBar.visibleAmount
+            pane.verticalScrollBar.value = rightmost.y
+            assertTrue(pane.viewport.viewRect.contains(rightmost), "Rightmost button must be reachable: $rightmost")
+
+            pane.setSize(page.preferredSize.width + 40, 350)
+            pane.layoutTree()
+            assertFalse(pane.horizontalScrollBar.isVisible, "A wide page must not show unnecessary scrolling")
+        }
+    }
+
     @Test
     fun `player discovery and JSON import are available on all world screens`() = onEdt {
         var searches = 0
@@ -119,6 +148,11 @@ class DesktopScreensTest {
 
     private fun Container.descendants(): Sequence<Component> = components.asSequence().flatMap {
         sequenceOf(it) + if (it is Container) it.descendants() else emptySequence()
+    }
+
+    private fun Container.layoutTree() {
+        doLayout()
+        components.filterIsInstance<Container>().forEach { it.layoutTree() }
     }
 
     private fun onEdt(action: () -> Unit) = SwingUtilities.invokeAndWait(action)
