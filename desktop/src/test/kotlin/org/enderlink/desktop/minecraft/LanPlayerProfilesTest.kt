@@ -14,6 +14,7 @@ import org.enderlink.desktop.transfer.TransferTarget
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.worldtransfer.WorldTransferStats
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.api.Timeout
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
@@ -38,6 +39,86 @@ class LanPlayerProfilesTest {
     private val hostB = UUID.fromString("123e4567-e89b-12d3-a456-426614174001")
     private val guestA = PlayerDataInspector.offlineUuid("PlayerA")
     private val guestB = PlayerDataInspector.offlineUuid("PlayerB")
+
+    @Test
+    @Timeout(45)
+    fun `modern world repeatedly returns over TCP to the same saves with both inventories intact`() = tcpRoundTrip(true)
+
+    @Test
+    @Timeout(45)
+    fun `legacy world repeatedly returns over TCP to the same saves with both inventories intact`() = tcpRoundTrip(false)
+
+    private fun tcpRoundTrip(modern: Boolean) {
+        data class Player(val repo: WorldRepository, val saves: Path, val owner: UUID, val guest: UUID) {
+            val world: Path get() = saves.resolve("World")
+        }
+        val a = Player(WorldRepository(root.resolve("repository-a")), root.resolve("minecraft-a/saves"), hostA, guestA)
+        val b = Player(WorldRepository(root.resolve("repository-b")), root.resolve("minecraft-b/saves"), hostB, guestB)
+        Files.createDirectories(a.world)
+        writeLevel(a.world, modern, hostA, "minecraft:diamond")
+        writeProfile(a.world, modern, hostA, "minecraft:diamond")
+        writeProfile(a.world, modern, guestB, "minecraft:emerald")
+        val sender = DesktopOperations(root.resolve("sender-profile"))
+        val receiver = DesktopOperations(root.resolve("receiver-profile"))
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            fun transfer(from: Player, to: Player, publish: Boolean = true): WorldTransferStats {
+                val port = ServerSocket(0).use { it.localPort }
+                val waiting = CountDownLatch(1)
+                sender.begin()
+                receiver.begin()
+                val incoming = executor.submit<WorldTransferStats> {
+                    val received = receiver.receive(to.repo, TransferTarget(Route.LOCAL, port = port),
+                        { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> })
+                    MinecraftSaves.install(to.repo, to.saves, "World", received.parentFingerprint, to.owner, to.guest)
+                    received
+                }
+                assertTrue(waiting.await(5, TimeUnit.SECONDS))
+                val sent = sender.send(from.repo, from.world.takeIf { publish },
+                    TransferTarget(Route.LOCAL, host = "127.0.0.1", port = port), {}, { _, _ -> },
+                    from.owner, from.guest, from.saves)
+                assertEquals(sent.versionId, incoming.get(5, TimeUnit.SECONDS).versionId)
+                assertEquals(from.repo.current()?.worldId, to.repo.current()?.worldId)
+                assertEquals(ManagedSaveState.UNCHANGED, MinecraftSaves.inspectManaged(from.repo, from.saves).single().state)
+                assertEquals(ManagedSaveState.UNCHANGED, MinecraftSaves.inspectManaged(to.repo, to.saves).single().state)
+                assertTrue(Files.notExists(to.saves.resolve(".enderlink-sync/World.properties")))
+                return sent
+            }
+
+            val aItems = listOf("minecraft:diamond", "minecraft:gold_ingot", "minecraft:netherite_ingot")
+            val bItems = listOf("minecraft:iron_ingot", "minecraft:copper_ingot", "minecraft:redstone")
+            val aGuestItems = listOf("minecraft:gold_ingot", "minecraft:emerald", "minecraft:lapis_lazuli")
+            var expectedB = "minecraft:emerald"
+            var worldId: String? = null
+            repeat(3) { cycle ->
+                writeLevel(a.world, modern, hostA, aItems[cycle])
+                writeProfile(a.world, modern, hostA, aItems[cycle])
+                transfer(a, b)
+                if (worldId == null) worldId = a.repo.current()?.worldId
+                assertEquals(worldId, a.repo.current()?.worldId)
+                assertProfile(b.world, modern, hostB, expectedB)
+                assertProfile(b.world, modern, guestA, aItems[cycle])
+                assertEquals(0, transfer(a, b, publish = false).transferredBytes)
+
+                writeLevel(b.world, modern, hostB, bItems[cycle])
+                writeProfile(b.world, modern, hostB, bItems[cycle])
+                writeProfile(b.world, modern, guestA, aGuestItems[cycle])
+                transfer(b, a)
+                assertProfile(a.world, modern, hostA, aGuestItems[cycle])
+                assertProfile(a.world, modern, guestB, bItems[cycle])
+                expectedB = bItems[cycle]
+            }
+            assertTrue(a.repo.versions().size >= 6)
+            assertTrue(b.repo.versions().size >= 6)
+            a.repo.verifyCurrent()
+            b.repo.verifyCurrent()
+        } finally {
+            sender.cancel()
+            receiver.cancel()
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
 
     @Test
     fun `modern world preserves both players across host and guest roles`() = roundTrip(modern = true)
