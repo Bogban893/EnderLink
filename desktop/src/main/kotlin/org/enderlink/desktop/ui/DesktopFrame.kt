@@ -44,10 +44,12 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
     val homeScreen = HomeScreen(::showPage, { controller.refreshStatus() },
         { controller.openWorldFolder() }, { controller.importOwner() }, { controller.sendCurrent() },
         { controller.selectLibraryWorld(it) }, { controller.newWorld() }, { controller.importWorld() },
-        { controller.chooseLibraryRoot() }, { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
+        { controller.chooseLibraryRoot() }, { controller.detectPlayerProfiles() }, { controller.importPlayerJson() },
+        { controller.refreshMinecraftWorlds() }, { controller.importMinecraftWorld(it) })
     val sendScreen = SendScreen({ controller.chooseDirectory(it) },
         { controller.startSend() }, { controller.cancelOperation() }, { controller.selectInstalledForSend() },
-        { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
+        { controller.detectPlayerProfiles() }, { controller.importPlayerJson() },
+        { controller.refreshMinecraftWorlds() }, { controller.importMinecraftWorld(it) })
     val receiveScreen = ReceiveScreen({ controller.chooseDirectory(it) },
         { controller.startReceive() }, { controller.cancelOperation() }, { controller.installMinecraft() },
         { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
@@ -104,6 +106,8 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         actionButtons.forEach { it.isEnabled = !busy }
         repositoryField.isEnabled = !busy
         homeScreen.libraryWorlds.isEnabled = !busy
+        homeScreen.minecraftWorlds.isEnabled = !busy
+        sendScreen.minecraftWorlds.isEnabled = !busy
         receiveScreen.savesField.isEnabled = !busy
         receiveScreen.saveNameField.isEnabled = !busy
         setCanCancel(busy && cancellable)

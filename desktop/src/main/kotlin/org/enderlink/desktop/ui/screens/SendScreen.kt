@@ -27,8 +27,11 @@ internal class SendScreen(
     onSelectInstalled: () -> Unit = {},
     onDetectPlayer: () -> Unit = {},
     onImportPlayerJson: () -> Unit = {},
+    onRefreshMinecraftWorlds: () -> Unit = {},
+    onSelectMinecraftWorld: (Int) -> Unit = {},
 ) {
     val sourceField = field()
+    val minecraftWorlds = combo(arrayOf<String>()).apply { alignmentX = 0f }
     val ownerField = field()
     val lanNameField = field()
     val friendSend = combo(arrayOf(""))
@@ -44,6 +47,14 @@ internal class SendScreen(
         val world = Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             add(label(messages.text("send.sourceSection"), 11, C.green, true)); add(gap(15))
+            add(label(messages.text("minecraft.worldsSection"), 13, C.text, true)); add(gap(7))
+            add(minecraftWorlds)
+            add(gap(10)); add(horizontal(BlockButton(messages.text("action.selectMinecraftWorld")).also { actionButtons += it }.apply {
+                addActionListener { onSelectMinecraftWorld(minecraftWorlds.selectedIndex) }
+            }, BlockButton(messages.text("action.refreshMinecraftWorlds")).also { actionButtons += it }.apply {
+                addActionListener { onRefreshMinecraftWorlds() }
+            }))
+            add(gap(10)); add(label(messages.text("minecraft.worldsHint"), 12, C.muted)); add(gap(15))
             add(label(messages.text("send.sourceLabel"), 13, C.text, true)); add(gap(7))
             add(horizontal(sourceField, BlockButton(messages.text("action.select")).apply { addActionListener { onChooseDirectory(sourceField) } }))
             add(gap(10)); add(label(messages.text("send.existingHint"), 12, C.muted))

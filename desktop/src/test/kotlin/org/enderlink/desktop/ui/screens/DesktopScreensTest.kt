@@ -15,6 +15,30 @@ import kotlin.test.assertTrue
 
 class DesktopScreensTest {
     @Test
+    fun `Minecraft world dropdowns forward selection and keep manual folder selection`() = onEdt {
+        val calls = mutableListOf<String>()
+        val home = HomeScreen({}, {}, {}, { }, onImportWorld = { calls += "manual-import" },
+            onRefreshMinecraftWorlds = { calls += "home-refresh" }, onImportMinecraftWorld = { calls += "home-$it" })
+        var chosen: JTextField? = null
+        val send = SendScreen({ chosen = it }, {}, {}, onRefreshMinecraftWorlds = { calls += "send-refresh" },
+            onSelectMinecraftWorld = { calls += "send-$it" })
+        for (combo in listOf(home.minecraftWorlds, send.minecraftWorlds)) {
+            combo.addItem("First World")
+            combo.addItem("Second World")
+            combo.selectedIndex = 1
+        }
+        assertTrue(calls.isEmpty())
+        home.panel.click(messages.text("action.refreshMinecraftWorlds"))
+        home.panel.click(messages.text("action.importMinecraftWorld"))
+        home.panel.click(messages.text("action.importWorld"))
+        send.panel.click(messages.text("action.refreshMinecraftWorlds"))
+        send.panel.click(messages.text("action.selectMinecraftWorld"))
+        send.panel.click(messages.text("action.select"))
+        assertEquals(listOf("home-refresh", "home-1", "manual-import", "send-refresh", "send-1"), calls)
+        assertSame(send.sourceField, chosen)
+    }
+
+    @Test
     fun `narrow pages can scroll to their rightmost buttons and hide the scrollbar when widened`() = onEdt {
         val pages = listOf(
             HomeScreen({}, {}, {}, {}).panel,

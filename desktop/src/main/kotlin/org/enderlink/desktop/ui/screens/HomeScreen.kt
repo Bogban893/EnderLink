@@ -28,6 +28,8 @@ internal class HomeScreen(
     onChooseLibraryRoot: () -> Unit = {},
     onDetectPlayer: () -> Unit = {},
     onImportPlayerJson: () -> Unit = {},
+    onRefreshMinecraftWorlds: () -> Unit = {},
+    onImportMinecraftWorld: (Int) -> Unit = {},
 ) {
     val ownerField = field()
     val lanNameField = field()
@@ -40,6 +42,7 @@ internal class HomeScreen(
         addActionListener { onSendCurrent() }
     }
     val libraryWorlds = combo(arrayOf<String>())
+    val minecraftWorlds = combo(arrayOf<String>()).apply { alignmentX = 0f }
     val libraryRootField = field().apply { isEditable = false }
 
     val panel: JPanel = page(messages.text("home.title"), messages.text("home.description")).apply {
@@ -58,6 +61,17 @@ internal class HomeScreen(
                 sendCurrentButton.also { actionButtons += it }))
         }
         add(summary); add(gap(24))
+        add(Surface().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            add(label(messages.text("minecraft.worldsSection"), 11, C.green, true)); add(gap(10))
+            add(label(messages.text("minecraft.worldsHint"), 12, C.muted)); add(gap(10))
+            add(minecraftWorlds)
+            add(gap(12)); add(horizontal(BlockButton(messages.text("action.importMinecraftWorld")).also { actionButtons += it }.apply {
+                addActionListener { onImportMinecraftWorld(minecraftWorlds.selectedIndex) }
+            }, BlockButton(messages.text("action.refreshMinecraftWorlds")).also { actionButtons += it }.apply {
+                addActionListener { onRefreshMinecraftWorlds() }
+            }))
+        }); add(gap(24))
         add(Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             add(label(messages.text("home.library"), 11, C.green, true)); add(gap(9))
