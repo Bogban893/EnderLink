@@ -78,14 +78,14 @@ class LanPlayerProfilesTest {
     }
 
     private fun roundTrip(modern: Boolean) {
-        val source = Files.createDirectory(root.resolve("source"))
+        val source = Files.createDirectories(root.resolve("initial-saves/source"))
         writeLevel(source, modern, hostA, "minecraft:diamond")
         writeProfile(source, modern, hostA, "minecraft:diamond")
         writeProfile(source, modern, guestA, "minecraft:apple")
         writeProfile(source, modern, guestB, "minecraft:emerald")
         val originalLevel = Files.readAllBytes(source.resolve("level.dat"))
         val repo = WorldRepository(root.resolve("repository"))
-        val first = repo.publishSingleplayer(source, hostA, guestA)
+        val first = MinecraftSaves.publish(repo, source, source.parent, hostA, guestA)
         assertProfile(repo.workingDirectory, modern, guestA, "minecraft:diamond")
         assertProfile(source, modern, guestA, "minecraft:apple")
         assertContentEquals(originalLevel, Files.readAllBytes(source.resolve("level.dat")))
@@ -96,7 +96,7 @@ class LanPlayerProfilesTest {
         writeLevel(saveB, modern, hostB, "minecraft:iron_ingot")
         writeProfile(saveB, modern, hostB, "minecraft:iron_ingot")
         writeProfile(saveB, modern, guestA, "minecraft:gold_ingot")
-        val second = repo.publishSingleplayer(saveB, hostB, guestB)
+        val second = MinecraftSaves.publish(repo, saveB, saveB.parent, hostB, guestB)
         assertEquals(first.versionId, second.parentVersionId)
         assertProfile(repo.workingDirectory, modern, guestB, "minecraft:iron_ingot")
         assertProfile(repo.workingDirectory, modern, guestA, "minecraft:gold_ingot")
@@ -107,9 +107,9 @@ class LanPlayerProfilesTest {
         writeLevel(saveA, modern, hostA, "minecraft:netherite_ingot")
         writeProfile(saveA, modern, hostA, "minecraft:netherite_ingot")
         writeProfile(saveA, modern, guestB, "minecraft:copper_ingot")
-        repo.publishSingleplayer(saveA, hostA, guestA)
+        MinecraftSaves.publish(repo, saveA, saveA.parent, hostA, guestA)
         assertProfile(repo.workingDirectory, modern, guestA, "minecraft:netherite_ingot")
-        val nextB = MinecraftSaves.install(repo, root.resolve("next-saves-b"), "World", owner = hostB, guest = guestB).directory
+        val nextB = MinecraftSaves.install(repo, root.resolve("saves-b"), "World", owner = hostB, guest = guestB).directory
         assertProfile(nextB, modern, hostB, "minecraft:copper_ingot")
         assertContentEquals(originalLevel, Files.readAllBytes(source.resolve("level.dat")))
         repo.verifyCurrent()

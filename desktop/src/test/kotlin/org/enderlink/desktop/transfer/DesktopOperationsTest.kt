@@ -2,6 +2,7 @@ package org.enderlink.desktop.transfer
 
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.desktop.minecraft.MinecraftSaves
+import org.enderlink.desktop.minecraft.ManagedSaveState
 import org.enderlink.network.RemoteTransferException
 import org.enderlink.network.TransferRejectedException
 import org.enderlink.world.WorldRepository
@@ -9,6 +10,7 @@ import org.enderlink.worldtransfer.WorldTransferStats
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
 import java.net.ServerSocket
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
@@ -24,6 +26,22 @@ import kotlin.test.assertTrue
 @Timeout(20)
 class DesktopOperationsTest {
     @TempDir lateinit var root: Path
+
+    @Test
+    fun `successful publication is tracked even when the subsequent connection fails`() {
+        val saves = Files.createDirectory(root.resolve("saves"))
+        val source = Files.createDirectory(saves.resolve("World"))
+        Files.writeString(source.resolve("level.dat"), "played world")
+        val repo = WorldRepository(root.resolve("repository"))
+        val unavailablePort = ServerSocket(0).use { it.localPort }
+        assertFailsWith<IOException> {
+            DesktopOperations(root.resolve("profile")).apply { begin() }.send(repo, source,
+                TransferTarget(Route.LOCAL, host = "127.0.0.1", port = unavailablePort), {}, { _, _ -> }, savesDirectory = saves)
+        }
+        assertTrue(MinecraftSaves.tracks(repo, saves, "World"))
+        assertEquals(ManagedSaveState.UNCHANGED, MinecraftSaves.inspectManaged(repo, saves).single().state)
+        assertEquals("played world", Files.readString(source.resolve("level.dat")))
+    }
 
     @Test
     fun `publication failure stays distinct from a network failure`() {

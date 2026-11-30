@@ -51,13 +51,13 @@ class DesktopOperations(private val profileDirectory: Path = IrohProfile.default
         message: (String) -> Unit, progress: (Long, Long) -> Unit,
         owner: UUID? = null,
         guest: UUID? = null,
+        savesDirectory: Path? = null,
     ): WorldTransferStats {
         if (source != null || owner != null && guest != null) {
             message(messages.text("transfer.publishing"))
             try {
                 if (source != null) {
-                    MinecraftSaves.requireClosed(source)
-                    if (owner == null) repository.publish(source) else repository.publishSingleplayer(source, owner, guest)
+                    MinecraftSaves.publish(repository, source, savesDirectory, owner, guest)
                 } else {
                     MinecraftSaves.requireClosed(repository.workingDirectory)
                     repository.preparePublishedLanOwner(requireNotNull(owner), requireNotNull(guest))
