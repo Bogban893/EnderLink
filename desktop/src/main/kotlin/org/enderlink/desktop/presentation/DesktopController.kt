@@ -6,7 +6,6 @@ import org.enderlink.desktop.transfer.WorldPublicationException
 import org.enderlink.desktop.minecraft.MinecraftSaves
 import org.enderlink.desktop.minecraft.MinecraftWorlds
 import org.enderlink.desktop.minecraft.ManagedSaveState
-import org.enderlink.desktop.transfer.Route
 import org.enderlink.desktop.transfer.TransferTarget
 import org.enderlink.desktop.settings.DesktopPreferences
 import org.enderlink.desktop.settings.DesktopSettings
@@ -18,13 +17,11 @@ import org.enderlink.desktop.ui.shortId
 import org.enderlink.desktop.ui.size
 import org.enderlink.minecraft.LauncherProfiles
 import org.enderlink.minecraft.LauncherProfileDiscovery
-import org.enderlink.network.iroh.IrohProfile
 import org.enderlink.network.RemoteTransferException
 import org.enderlink.network.TransferFailureClassifier
 import org.enderlink.network.TransferFailureKind
 import org.enderlink.network.TransferDiagnostics
 import org.enderlink.network.TransferRejectedException
-import org.enderlink.network.discovery.DiscoveryClient
 import org.enderlink.world.PlayerDataInspector
 import org.enderlink.world.PlayerProfileChoice
 import org.enderlink.world.PlayerProfileConflictException
@@ -36,14 +33,12 @@ import org.enderlink.worldtransfer.ParentFingerprint
 import org.enderlink.worldtransfer.WorldTransferPhase
 import org.enderlink.worldtransfer.WorldTransferTimeoutException
 import java.io.IOException
-import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import javax.swing.JRadioButton
 import javax.swing.SwingUtilities
 
 /** Coordinates desktop actions; screens only collect input and display results. */
@@ -82,8 +77,6 @@ internal class DesktopController(
             worldStates[activeRepositoryPath] = WorldUiState(preferences.saveName, preferences.parentFingerprint)
         }
         view.repositoryField.text = preferences.repository
-        view.friendsScreen.coordinatorUrl.text = preferences.coordinatorUrl
-        operations.coordinatorUrl = preferences.coordinatorUrl
         view.homeScreen.libraryRootField.text = preferences.libraryRoot
         view.receiveScreen.savesField.text = preferences.saves
         view.receiveScreen.saveNameField.text = preferences.saveName
@@ -144,7 +137,7 @@ internal class DesktopController(
         if (source != null && (!Files.isDirectory(source) || !Files.isRegularFile(source.resolve("level.dat")))) {
             dialogs.warning(messages.text("transfer.source.required")); return
         }
-        val target = target(view.sendScreen.sendRoute, view.sendScreen.friendSend, view.sendScreen.sendHost, view.sendScreen.sendPort) ?: return
+        val target = tcpTarget(view.sendScreen.sendHost, view.sendScreen.sendPort) ?: return
         val repository = repository() ?: return
         val identity = if (source != null || view.sendScreen.lanNameField.text.isNotBlank())
             selectedPlayer(view.sendScreen.ownerField) ?: return else null
@@ -334,7 +327,7 @@ internal class DesktopController(
 
     fun startReceive() {
         if (servers.isRunning) { dialogs.warning(messages.text("server.stopFirst")); return }
-        val target = target(view.receiveScreen.receiveRoute, view.receiveScreen.friendReceive, null, view.receiveScreen.receivePort) ?: return
+        val target = tcpTarget(null, view.receiveScreen.receivePort) ?: return
         val repository = repository() ?: return
         val saves = minecraftDestination() ?: return
         val libraryRoot = Path.of(view.homeScreen.libraryRootField.text)
@@ -351,8 +344,8 @@ internal class DesktopController(
                 if (cached > 0) statusAsync(messages.text("transfer.cached", cached.toString()))
             }
             if (operations.wasCancelled) throw InterruptedException(messages.text("status.cancelled"))
-            val result = try { operations.receive(repository, target, ::statusAsync, progress::update) { manifest, peerId ->
-                confirmIncomingWorld(target, peerId, manifest)
+            val result = try { operations.receive(repository, target, ::statusAsync, progress::update) { manifest ->
+                confirmIncomingWorld(manifest)
             } }
                 catch (error: WorldConflictException) { throw error }
                 catch (error: TransferRejectedException) { throw error }
@@ -383,9 +376,8 @@ internal class DesktopController(
         }
     }
 
-    private fun confirmIncomingWorld(target: TransferTarget, peerId: String?, manifest: WorldManifest): Boolean {
-        val peer = if (target.route == Route.FRIEND) messages.text("transfer.peerFriend", target.friend, requireNotNull(peerId))
-            else messages.text("transfer.peerTcp")
+    private fun confirmIncomingWorld(manifest: WorldManifest): Boolean {
+        val peer = messages.text("transfer.peerTcp")
         val files = manifest.entries.count { it.type == WorldEntryType.FILE }
         val bytes = manifest.entries.fold(0L) { total, entry -> Math.addExact(total, entry.size) }
         val accepted = AtomicBoolean(false)
@@ -427,39 +419,12 @@ internal class DesktopController(
         }
     }
 
-    private fun target(group: Pair<JRadioButton, JRadioButton>, friend: javax.swing.JComboBox<String>,
-                       host: javax.swing.JTextField?, port: javax.swing.JTextField): TransferTarget? {
-        if (group.first.isSelected) {
-            val name = (friend.selectedItem as? String).orEmpty()
-            if (name.isBlank()) { dialogs.warning(messages.text("transfer.friend.addFirst")); return null }
-            return TransferTarget(Route.FRIEND, friend = name)
-        }
+    private fun tcpTarget(host: javax.swing.JTextField?, port: javax.swing.JTextField): TransferTarget? {
         val number = port.text.trim().toIntOrNull()
         if (number == null || number !in 1..65535) { dialogs.warning(messages.text("transfer.tcpPort.invalid")); return null }
         val address = host?.text?.trim().orEmpty()
         if (host != null && address.isBlank()) { dialogs.warning(messages.text("transfer.recipientAddress.required")); return null }
-        return TransferTarget(Route.LOCAL, host = address, port = number)
-    }
-
-    fun addFriend() {
-        val name = view.friendsScreen.friendName.text.trim(); val id = view.friendsScreen.friendId.text.trim()
-        jobs.run(messages.text("friends.saving"), { IrohProfile.open().use { it.add(name, id) } }) {
-            view.friendsScreen.friendName.text = ""; view.friendsScreen.friendId.text = ""
-            view.status(messages.text("friends.added", name))
-            refreshFriends()
-        }
-    }
-
-    fun saveCoordinator() {
-        val address = view.friendsScreen.coordinatorUrl.text.trim()
-        if (address.isNotEmpty()) try { DiscoveryClient(URI.create(address)) }
-        catch (error: Exception) {
-            dialogs.warning(messages.text("discovery.invalidAddress", error.message))
-            return
-        }
-        operations.coordinatorUrl = address
-        saveSettings()
-        view.status(messages.text("discovery.saved"))
+        return TransferTarget(host = address, port = number)
     }
 
     fun importOwner() {
@@ -474,21 +439,6 @@ internal class DesktopController(
         jobs.run(messages.text("player.importing"), { repository.importLegacyPlayer(owner) }) { manifest ->
             view.status(messages.text("player.imported", shortId(manifest.versionId)))
             refreshStatus()
-        }
-    }
-
-    fun refreshFriends() {
-        jobs.run(messages.text("friends.profileLoading"), { IrohProfile.open().use { it.id to it.friends() } }) { (id, friends) ->
-            view.friendsScreen.ownId.text = id
-            val previousSend = view.sendScreen.friendSend.selectedItem as? String
-            val previousReceive = view.receiveScreen.friendReceive.selectedItem as? String
-            view.sendScreen.friendSend.removeAllItems(); view.receiveScreen.friendReceive.removeAllItems()
-            friends.keys.forEach { view.sendScreen.friendSend.addItem(it); view.receiveScreen.friendReceive.addItem(it) }
-            if (previousSend in friends) view.sendScreen.friendSend.selectedItem = previousSend
-            if (previousReceive in friends) view.receiveScreen.friendReceive.selectedItem = previousReceive
-            view.friendsScreen.friendsList.text = if (friends.isEmpty()) messages.text("friends.empty") else
-                "<html>" + friends.keys.joinToString("<br>") { "<span style='color:#84be60'>◆</span>  $it" } + "</html>"
-            view.status(messages.text("friends.ready", friends.size.toString()))
         }
     }
 
@@ -545,7 +495,6 @@ internal class DesktopController(
                 else -> messages.text("player.fileCount", (player.legacyPlayerFiles + player.modernPlayerFiles).toString())
             }
             view.status(messages.text("repository.updated"))
-            if (view.friendsScreen.ownId.text.isBlank()) refreshFriends()
         }
     }
 
@@ -644,7 +593,6 @@ internal class DesktopController(
             saveName = view.receiveScreen.saveNameField.text,
             ownerUuid = ownerUuid,
             lanPlayerName = view.sendScreen.lanNameField.text,
-            coordinatorUrl = operations.coordinatorUrl,
             serverBase = view.serverScreen.serverBaseField.text,
             jar = view.serverScreen.jarField.text,
             parentFingerprint = lastParentFingerprint,

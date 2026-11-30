@@ -5,15 +5,13 @@ import org.enderlink.desktop.ui.components.BlockButton
 import org.enderlink.desktop.ui.components.C
 import org.enderlink.desktop.ui.components.Surface
 import org.enderlink.desktop.ui.components.TransferBar
-import org.enderlink.desktop.ui.components.combo
 import org.enderlink.desktop.ui.components.field
 import org.enderlink.desktop.ui.components.gap
 import org.enderlink.desktop.ui.components.horizontal
 import org.enderlink.desktop.ui.components.label
 import org.enderlink.desktop.ui.components.page
 import org.enderlink.desktop.ui.components.playerProfileActions
-import org.enderlink.desktop.ui.components.routeGroup
-import org.enderlink.desktop.ui.components.routePanel
+import org.enderlink.desktop.ui.components.connectionPanel
 import org.enderlink.desktop.ui.components.transferProgress
 import javax.swing.BoxLayout
 import javax.swing.JButton
@@ -28,9 +26,7 @@ internal class ReceiveScreen(
     onDetectPlayer: () -> Unit = {},
     onImportPlayerJson: () -> Unit = {},
 ) {
-    val friendReceive = combo(arrayOf(""))
     val receivePort = field("25570")
-    val receiveRoute = routeGroup()
     val savesField = field()
     val saveNameField = field()
     val ownerField = field()
@@ -48,7 +44,7 @@ internal class ReceiveScreen(
             add(label(messages.text("receive.conflictHint"), 12, C.muted))
         }
         add(info); add(gap(20))
-        add(routePanel(receiveRoute, friendReceive, null, receivePort, false)); add(gap(20))
+        add(connectionPanel(null, receivePort)); add(gap(20))
         add(Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             add(label(messages.text("receive.installSection"), 11, C.green, true)); add(gap(12))

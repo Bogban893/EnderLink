@@ -13,7 +13,6 @@ internal data class DesktopPreferences(
     val saveName: String = "EnderLink World",
     val ownerUuid: String = "",
     val lanPlayerName: String = "",
-    val coordinatorUrl: String = "",
     val serverBase: String = "",
     val jar: String = "",
     val parentFingerprint: ParentFingerprint? = null,
@@ -40,7 +39,6 @@ internal class DesktopSettings(
         saveName = properties.getProperty("saveName", "EnderLink World"),
         ownerUuid = properties.getProperty("ownerUuid", ""),
         lanPlayerName = properties.getProperty("lanPlayerName", ""),
-        coordinatorUrl = properties.getProperty("coordinatorUrl", ""),
         serverBase = properties.getProperty("serverBase", ""),
         jar = properties.getProperty("jar", ""),
         parentFingerprint = runCatching {
@@ -75,7 +73,6 @@ internal class DesktopSettings(
         properties.setProperty("saveName", preferences.saveName.trim())
         properties.setProperty("ownerUuid", preferences.ownerUuid.trim())
         properties.setProperty("lanPlayerName", preferences.lanPlayerName.trim())
-        properties.setProperty("coordinatorUrl", preferences.coordinatorUrl.trim())
         properties.setProperty("serverBase", preferences.serverBase.trim())
         properties.setProperty("jar", preferences.jar.trim())
         chooserKeys.forEach { key ->

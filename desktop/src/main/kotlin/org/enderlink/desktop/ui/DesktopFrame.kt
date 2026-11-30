@@ -27,7 +27,6 @@ import org.enderlink.desktop.ui.components.horizontal
 import org.enderlink.desktop.ui.components.label
 import org.enderlink.desktop.ui.components.scroll
 import org.enderlink.desktop.ui.components.stack
-import org.enderlink.desktop.ui.screens.FriendsScreen
 import org.enderlink.desktop.ui.screens.HomeScreen
 import org.enderlink.desktop.ui.screens.ReceiveScreen
 import org.enderlink.desktop.ui.screens.SendScreen
@@ -55,10 +54,8 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
     val serverScreen = ServerScreen({ controller.chooseDirectory(it) }, { controller.chooseFile(it) },
         { controller.servers.startServer() }, { controller.servers.stopServer() })
-    val friendsScreen = FriendsScreen({ controller.addFriend() }, { controller.refreshFriends() },
-        { controller.saveCoordinator() }, ::status)
     private val actionButtons = homeScreen.actionButtons + sendScreen.actionButtons +
-        receiveScreen.actionButtons + serverScreen.actionButtons + friendsScreen.actionButtons
+        receiveScreen.actionButtons + serverScreen.actionButtons
     private val cancelButtons = sendScreen.cancelButtons + receiveScreen.cancelButtons
     private val controller = DesktopController(this)
     private val serverTimer = Timer(1000) { controller.servers.watchServer() }
@@ -128,7 +125,7 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         top.add(gap(48))
         for ((id, title) in listOf(
             "home" to messages.text("nav.home"), "send" to messages.text("nav.send"), "receive" to messages.text("nav.receive"),
-            "server" to messages.text("nav.server"), "friends" to messages.text("nav.friends"),
+            "server" to messages.text("nav.server"),
         )) {
             val button = JButton(title).apply {
                 font = font(14, true); foreground = C.muted; background = C.sidebar
@@ -167,7 +164,6 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         cards.add(scroll(sendScreen.panel), "send")
         cards.add(scroll(receiveScreen.panel), "receive")
         cards.add(scroll(serverScreen.panel), "server")
-        cards.add(scroll(friendsScreen.panel), "friends")
         add(cards, BorderLayout.CENTER)
         repositoryField.addFocusListener(object : FocusAdapter() {
             override fun focusLost(e: FocusEvent) { controller.saveSettings(); controller.refreshStatus() }

@@ -5,6 +5,7 @@ import org.enderlink.desktop.ui.components.scroll
 import java.awt.Component
 import java.awt.Container
 import javax.swing.JButton
+import javax.swing.JRadioButton
 import javax.swing.JTextField
 import javax.swing.SwingUtilities
 import kotlin.test.Test
@@ -45,7 +46,6 @@ class DesktopScreensTest {
             SendScreen({}, {}, {}).panel,
             ReceiveScreen({}, {}, {}, {}).panel,
             ServerScreen({}, {}, {}, {}).panel,
-            FriendsScreen({}, {}, {}, {}).panel,
         )
         for (page in pages) {
             val pane = scroll(page)
@@ -97,10 +97,7 @@ class DesktopScreensTest {
         val send = SendScreen(choose, { calls += "send" }, { calls += "cancel-send" }, { calls += "select-installed" })
         val receive = ReceiveScreen(choose, { calls += "receive" }, { calls += "cancel-receive" }, { calls += "install" })
         val server = ServerScreen(choose, choose, { calls += "start" }, { calls += "stop" })
-        val friends = FriendsScreen({ calls += "add" }, { calls += "friends" },
-            { calls += "coordinator" }, { calls += it })
         assertTrue(calls.isEmpty())
-        assertFalse(friends.ownId.isEditable)
 
         home.panel.click(messages.text("action.send"))
         home.panel.click(messages.text("action.receive"))
@@ -125,45 +122,22 @@ class DesktopScreensTest {
         receive.panel.click(messages.text("action.install"))
         server.panel.click(messages.text("action.startServer"))
         server.stopButton.doClick(0)
-        friends.panel.click(messages.text("action.addFriend"))
-        friends.panel.click(messages.text("action.refreshFriends"))
 
         assertEquals(listOf("send", "receive", "refresh", "open", "owner", "send-current", "library-0", "new-world", "import-world", "change-library", "select-installed", "send", "cancel-send",
-            "receive", "cancel-receive", "install", "start", "stop", "add", "friends"), calls)
+            "receive", "cancel-receive", "install", "start", "stop"), calls)
     }
 
     @Test
-    fun `switching transfer route enables only inputs for that route and keeps entered values`() = onEdt {
+    fun `TCP inputs are available immediately without an internet route selector`() = onEdt {
         val send = SendScreen({}, {}, {})
         val receive = ReceiveScreen({}, {}, {}, {})
-        send.sendHost.text = "192.168.1.10"
-        send.sendPort.text = "25571"
-        send.friendSend.addItem("Alex")
-        send.friendSend.selectedItem = "Alex"
-        assertTrue(send.friendSend.isEnabled)
-        assertFalse(send.sendHost.isEnabled)
-        assertFalse(send.sendPort.isEnabled)
-        assertTrue(receive.friendReceive.isEnabled)
-        assertFalse(receive.receivePort.isEnabled)
-
-        send.sendRoute.second.doClick(0)
-        receive.receiveRoute.second.doClick(0)
-        assertFalse(send.friendSend.isEnabled)
         assertTrue(send.sendHost.isEnabled)
         assertTrue(send.sendPort.isEnabled)
-        assertFalse(receive.friendReceive.isEnabled)
         assertTrue(receive.receivePort.isEnabled)
-
-        send.sendRoute.first.doClick(0)
-        receive.receiveRoute.first.doClick(0)
-        assertTrue(send.friendSend.isEnabled)
-        assertFalse(send.sendHost.isEnabled)
-        assertFalse(send.sendPort.isEnabled)
-        assertTrue(receive.friendReceive.isEnabled)
-        assertFalse(receive.receivePort.isEnabled)
-        assertEquals("Alex", send.friendSend.selectedItem)
-        assertEquals("192.168.1.10", send.sendHost.text)
-        assertEquals("25571", send.sendPort.text)
+        assertEquals("25570", send.sendPort.text)
+        assertEquals(send.sendPort.text, receive.receivePort.text)
+        assertTrue(send.panel.descendants().none { it is JRadioButton })
+        assertTrue(receive.panel.descendants().none { it is JRadioButton })
     }
 
     private fun Container.click(text: String) {

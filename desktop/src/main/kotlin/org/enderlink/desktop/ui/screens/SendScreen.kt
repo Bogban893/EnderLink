@@ -12,8 +12,7 @@ import org.enderlink.desktop.ui.components.horizontal
 import org.enderlink.desktop.ui.components.label
 import org.enderlink.desktop.ui.components.page
 import org.enderlink.desktop.ui.components.playerProfileActions
-import org.enderlink.desktop.ui.components.routeGroup
-import org.enderlink.desktop.ui.components.routePanel
+import org.enderlink.desktop.ui.components.connectionPanel
 import org.enderlink.desktop.ui.components.transferProgress
 import javax.swing.BoxLayout
 import javax.swing.JButton
@@ -34,10 +33,8 @@ internal class SendScreen(
     val minecraftWorlds = combo(arrayOf<String>()).apply { alignmentX = 0f }
     val ownerField = field()
     val lanNameField = field()
-    val friendSend = combo(arrayOf(""))
     val sendHost = field("127.0.0.1")
     val sendPort = field("25570")
-    val sendRoute = routeGroup()
     val sendProgress = TransferBar()
     val sendProgressText = label("", 12, C.muted)
     val actionButtons = mutableListOf<JButton>()
@@ -69,7 +66,7 @@ internal class SendScreen(
             add(gap(7)); add(label(messages.text("player.lanNameHint"), 12, C.muted))
         }
         add(world); add(gap(20))
-        add(routePanel(sendRoute, friendSend, sendHost, sendPort, true)); add(gap(20))
+        add(connectionPanel(sendHost, sendPort)); add(gap(20))
         add(transferProgress(sendProgress, sendProgressText))
         add(gap(20))
         add(horizontal(BlockButton(messages.text("action.sendWorld"), true).also { actionButtons += it }.apply {

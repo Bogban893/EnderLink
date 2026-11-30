@@ -9,7 +9,6 @@ import org.enderlink.world.WorldManifest
 import org.enderlink.world.WorldObjectRef
 import org.enderlink.world.WorldScanner
 import org.enderlink.desktop.transfer.DesktopOperations
-import org.enderlink.desktop.transfer.Route
 import org.enderlink.desktop.transfer.TransferTarget
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.worldtransfer.WorldTransferStats
@@ -58,8 +57,8 @@ class LanPlayerProfilesTest {
         writeLevel(a.world, modern, hostA, "minecraft:diamond")
         writeProfile(a.world, modern, hostA, "minecraft:diamond")
         writeProfile(a.world, modern, guestB, "minecraft:emerald")
-        val sender = DesktopOperations(root.resolve("sender-profile"))
-        val receiver = DesktopOperations(root.resolve("receiver-profile"))
+        val sender = DesktopOperations()
+        val receiver = DesktopOperations()
         val executor = Executors.newSingleThreadExecutor()
         try {
             fun transfer(from: Player, to: Player, publish: Boolean = true): WorldTransferStats {
@@ -68,14 +67,14 @@ class LanPlayerProfilesTest {
                 sender.begin()
                 receiver.begin()
                 val incoming = executor.submit<WorldTransferStats> {
-                    val received = receiver.receive(to.repo, TransferTarget(Route.LOCAL, port = port),
+                    val received = receiver.receive(to.repo, TransferTarget(port = port),
                         { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> })
                     MinecraftSaves.install(to.repo, to.saves, "World", received.parentFingerprint, to.owner, to.guest)
                     received
                 }
                 assertTrue(waiting.await(5, TimeUnit.SECONDS))
                 val sent = sender.send(from.repo, from.world.takeIf { publish },
-                    TransferTarget(Route.LOCAL, host = "127.0.0.1", port = port), {}, { _, _ -> },
+                    TransferTarget(host = "127.0.0.1", port = port), {}, { _, _ -> },
                     from.owner, from.guest, from.saves)
                 assertEquals(sent.versionId, incoming.get(5, TimeUnit.SECONDS).versionId)
                 assertEquals(from.repo.current()?.worldId, to.repo.current()?.worldId)
@@ -460,13 +459,13 @@ class LanPlayerProfilesTest {
         val executor = Executors.newSingleThreadExecutor()
         try {
             val incoming = executor.submit<WorldTransferStats> {
-                DesktopOperations(root.resolve("receiver-profile")).receive(receiver,
-                    TransferTarget(Route.LOCAL, port = port),
+                DesktopOperations().receive(receiver,
+                    TransferTarget(port = port),
                     { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> })
             }
             assertTrue(waiting.await(5, TimeUnit.SECONDS))
-            DesktopOperations(root.resolve("sender-profile")).send(sender, null,
-                TransferTarget(Route.LOCAL, host = "127.0.0.1", port = port), {}, { _, _ -> }, hostB, guestB)
+            DesktopOperations().send(sender, null,
+                TransferTarget(host = "127.0.0.1", port = port), {}, { _, _ -> }, hostB, guestB)
             assertEquals(sender.current()?.versionId, incoming.get(5, TimeUnit.SECONDS).versionId)
             assertEquals(first.versionId, sender.current()?.parentVersionId)
             assertProfile(receiver.workingDirectory, true, guestB, "minecraft:emerald")
