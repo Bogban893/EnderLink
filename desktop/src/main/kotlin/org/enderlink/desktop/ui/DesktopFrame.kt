@@ -44,11 +44,13 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
     val homeScreen = HomeScreen(::showPage, { controller.refreshStatus() },
         { controller.openWorldFolder() }, { controller.importOwner() }, { controller.sendCurrent() },
         { controller.selectLibraryWorld(it) }, { controller.newWorld() }, { controller.importWorld() },
-        { controller.chooseLibraryRoot() })
+        { controller.chooseLibraryRoot() }, { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
     val sendScreen = SendScreen({ controller.chooseDirectory(it) },
-        { controller.startSend() }, { controller.cancelOperation() }, { controller.selectInstalledForSend() })
+        { controller.startSend() }, { controller.cancelOperation() }, { controller.selectInstalledForSend() },
+        { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
     val receiveScreen = ReceiveScreen({ controller.chooseDirectory(it) },
-        { controller.startReceive() }, { controller.cancelOperation() }, { controller.installMinecraft() })
+        { controller.startReceive() }, { controller.cancelOperation() }, { controller.installMinecraft() },
+        { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
     val serverScreen = ServerScreen({ controller.chooseDirectory(it) }, { controller.chooseFile(it) },
         { controller.servers.startServer() }, { controller.servers.stopServer() })
     val friendsScreen = FriendsScreen({ controller.addFriend() }, { controller.refreshFriends() },

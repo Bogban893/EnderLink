@@ -116,6 +116,6 @@ internal class DesktopSettings(
     }
 
     private companion object {
-        val chooserKeys = listOf("repository", "source", "saves", "server", "library", "jar")
+        val chooserKeys = listOf("repository", "source", "saves", "server", "library", "jar", "playerJson")
     }
 }

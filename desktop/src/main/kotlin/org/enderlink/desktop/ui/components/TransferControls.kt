@@ -4,11 +4,19 @@ import org.enderlink.desktop.i18n.messages
 import javax.swing.BoxLayout
 import javax.swing.ButtonGroup
 import javax.swing.JLabel
+import javax.swing.JButton
 import javax.swing.JPanel
 import javax.swing.JRadioButton
 import javax.swing.BorderFactory
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
+
+internal fun playerProfileActions(buttons: MutableList<JButton>, onDetect: () -> Unit, onImport: () -> Unit): JPanel =
+    horizontal(BlockButton(messages.text("player.detect")).also { buttons += it }.apply {
+        addActionListener { onDetect() }
+    }, BlockButton(messages.text("player.fromJson")).also { buttons += it }.apply {
+        addActionListener { onImport() }
+    })
 
 internal fun routePanel(group: Pair<JRadioButton, JRadioButton>, friend: javax.swing.JComboBox<String>,
                        host: javax.swing.JTextField?, port: javax.swing.JTextField, sending: Boolean): JPanel = Surface().apply {

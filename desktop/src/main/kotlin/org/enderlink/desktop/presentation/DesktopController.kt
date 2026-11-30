@@ -15,6 +15,8 @@ import org.enderlink.desktop.ui.DesktopFrame
 import org.enderlink.desktop.ui.dialogs.DesktopDialogs
 import org.enderlink.desktop.ui.shortId
 import org.enderlink.desktop.ui.size
+import org.enderlink.minecraft.LauncherProfiles
+import org.enderlink.minecraft.LauncherProfileDiscovery
 import org.enderlink.network.iroh.IrohProfile
 import org.enderlink.network.RemoteTransferException
 import org.enderlink.network.TransferFailureClassifier
@@ -93,17 +95,21 @@ internal class DesktopController(
         view.serverScreen.serverBaseField.text = preferences.serverBase
         view.serverScreen.jarField.text = preferences.jar
         lastParentFingerprint = worldStates[activeRepositoryPath]?.parentFingerprint ?: preferences.parentFingerprint
+        val profileDirectories = playerProfileDirectories(preferences.saves)
         jobs.run(messages.text("repository.reading"), {
             val library = DesktopWorldLibrary(Path.of(preferences.libraryRoot))
             library.prepare(Path.of(preferences.saves))
             val existing = preferences.repository.takeIf(String::isNotBlank)?.let(Path::of)
                 ?: library.repositories().firstOrNull()
-            (existing ?: library.create()) to if (existing == null) availableSaveName(Path.of(preferences.saves), preferences.saveName,
+            val saveName = if (existing == null) availableSaveName(Path.of(preferences.saves), preferences.saveName,
                 preferences.worldStates.values.map(WorldUiState::saveName).toSet())
                 else preferences.saveName
-        }) { (selected, saveName) ->
+            Triple(existing ?: library.create(), saveName,
+                if (preferences.ownerUuid.isBlank()) LauncherProfiles.discover(profileDirectories) else null)
+        }) { (selected, saveName, profiles) ->
             activateRepository(selected.toString())
             if (repositoryKey(selected.toString()) !in worldStates) view.receiveScreen.saveNameField.text = saveName
+            if (view.sendScreen.ownerField.text.isBlank() && profiles != null) showPlayerProfiles(profiles, showEmpty = false)
             saveSettings()
             refreshStatus()
         }
@@ -653,6 +659,51 @@ internal class DesktopController(
         return owner
     }
 
+    fun detectPlayerProfiles(onlyIfEmpty: Boolean = false) {
+        if (jobs.isBusy) return
+        val previous = view.sendScreen.ownerField.text
+        if (onlyIfEmpty && previous.isNotBlank()) return
+        val directories = playerProfileDirectories(view.receiveScreen.savesField.text)
+        jobs.run(messages.text("player.searching"), { LauncherProfiles.discover(directories) }) { profiles ->
+            if (view.sendScreen.ownerField.text == previous) showPlayerProfiles(profiles, showEmpty = !onlyIfEmpty)
+        }
+    }
+
+    fun importPlayerJson() {
+        if (jobs.isBusy) return
+        val initial = chooserDirectories["playerJson"] ?: pathOrNull(view.receiveScreen.savesField.text)?.parent?.toString().orEmpty()
+        val selected = dialogs.choosePlayerJson(initial) ?: return
+        val path = Path.of(selected)
+        chooserDirectories["playerJson"] = path.parent.toString()
+        val previous = view.sendScreen.ownerField.text
+        jobs.run(messages.text("player.searching"), { LauncherProfiles.read(path) }) { profiles ->
+            if (view.sendScreen.ownerField.text == previous) showPlayerProfiles(LauncherProfileDiscovery(profiles, emptyList()))
+        }
+    }
+
+    private fun playerProfileDirectories(saves: String): List<Path> = listOfNotNull(
+        pathOrNull(saves)?.toAbsolutePath()?.parent,
+        pathOrNull(view.sendScreen.sourceField.text)?.toAbsolutePath()?.parent?.parent,
+        MinecraftSaves.defaultDirectory().parent,
+    ).distinct()
+
+    private fun showPlayerProfiles(discovery: LauncherProfileDiscovery, showEmpty: Boolean = true) {
+        if (discovery.unreadableFiles.isNotEmpty()) {
+            dialogs.warning(messages.text("player.unreadableProfiles", discovery.unreadableFiles.joinToString("\n")))
+        }
+        if (discovery.profiles.isEmpty()) {
+            if (showEmpty) dialogs.warning(messages.text("player.notFound"))
+            return
+        }
+        val current = runCatching { UUID.fromString(view.sendScreen.ownerField.text.trim()) }.getOrNull()
+        val selected = dialogs.chooseLauncherProfile(discovery.profiles, current,
+            requireChoice = discovery.unreadableFiles.isNotEmpty()) ?: return
+        view.sendScreen.ownerField.text = selected.uuid.toString()
+        ownerUuid = selected.uuid.toString()
+        saveSettings()
+        view.statusSuccess(messages.text("player.selected", selected.name, selected.uuid.toString()))
+    }
+
     fun chooseDirectory(target: javax.swing.JTextField) {
         val purpose = when (target) {
             view.repositoryField -> DirectoryPurpose.REPOSITORY
@@ -665,6 +716,7 @@ internal class DesktopController(
             target.text = it
             saveSettings()
             if (target === view.repositoryField) refreshStatus()
+            else if (purpose == DirectoryPurpose.SAVES || purpose == DirectoryPurpose.SOURCE) detectPlayerProfiles(onlyIfEmpty = true)
         }
     }
 

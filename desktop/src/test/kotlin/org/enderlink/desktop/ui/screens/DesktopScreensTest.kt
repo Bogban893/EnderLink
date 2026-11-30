@@ -14,6 +14,26 @@ import kotlin.test.assertTrue
 
 class DesktopScreensTest {
     @Test
+    fun `player discovery and JSON import are available on all world screens`() = onEdt {
+        var searches = 0
+        var imports = 0
+        val detect = { searches++; Unit }
+        val import = { imports++; Unit }
+        val home = HomeScreen({}, {}, {}, {}, onDetectPlayer = detect, onImportPlayerJson = import)
+        val send = SendScreen({}, {}, {}, onDetectPlayer = detect, onImportPlayerJson = import)
+        val receive = ReceiveScreen({}, {}, {}, {}, onDetectPlayer = detect, onImportPlayerJson = import)
+        for ((panel, buttons) in listOf(home.panel to home.actionButtons, send.panel to send.actionButtons,
+            receive.panel to receive.actionButtons)) {
+            panel.click(messages.text("player.detect"))
+            panel.click(messages.text("player.fromJson"))
+            assertTrue(buttons.any { it.text == messages.text("player.detect") })
+            assertTrue(buttons.any { it.text == messages.text("player.fromJson") })
+        }
+        assertEquals(3, searches)
+        assertEquals(3, imports)
+    }
+
+    @Test
     fun `screens forward actions without starting operations during construction`() = onEdt {
         val calls = mutableListOf<String>()
         var chosenField: JTextField? = null

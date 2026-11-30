@@ -11,6 +11,7 @@ import org.enderlink.desktop.ui.components.gap
 import org.enderlink.desktop.ui.components.horizontal
 import org.enderlink.desktop.ui.components.label
 import org.enderlink.desktop.ui.components.page
+import org.enderlink.desktop.ui.components.playerProfileActions
 import org.enderlink.desktop.ui.components.routeGroup
 import org.enderlink.desktop.ui.components.routePanel
 import org.enderlink.desktop.ui.components.transferProgress
@@ -24,6 +25,8 @@ internal class ReceiveScreen(
     onReceive: () -> Unit,
     onCancel: () -> Unit,
     onInstall: () -> Unit,
+    onDetectPlayer: () -> Unit = {},
+    onImportPlayerJson: () -> Unit = {},
 ) {
     val friendReceive = combo(arrayOf(""))
     val receivePort = field("25570")
@@ -53,6 +56,7 @@ internal class ReceiveScreen(
             add(horizontal(savesField, BlockButton(messages.text("action.select")).apply { addActionListener { onChooseDirectory(savesField) } }))
             add(gap(12)); add(label(messages.text("receive.folderLabel"), 13, C.text, true)); add(gap(7)); add(saveNameField)
             add(gap(12)); add(label(messages.text("player.ownerUuidLabel"), 13, C.text, true)); add(gap(7)); add(ownerField)
+            add(gap(8)); add(playerProfileActions(actionButtons, onDetectPlayer, onImportPlayerJson))
             add(gap(12)); add(label(messages.text("player.lanNameLabel"), 13, C.text, true)); add(gap(7)); add(lanNameField)
             add(gap(7)); add(label(messages.text("player.lanNameHint"), 12, C.muted))
             add(gap(10)); add(label(messages.text("receive.installHint"), 12, C.muted))

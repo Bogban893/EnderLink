@@ -11,6 +11,7 @@ import org.enderlink.desktop.ui.components.gap
 import org.enderlink.desktop.ui.components.horizontal
 import org.enderlink.desktop.ui.components.label
 import org.enderlink.desktop.ui.components.page
+import org.enderlink.desktop.ui.components.playerProfileActions
 import javax.swing.BoxLayout
 import javax.swing.JButton
 import javax.swing.JPanel
@@ -25,6 +26,8 @@ internal class HomeScreen(
     onNewWorld: () -> Unit = {},
     onImportWorld: () -> Unit = {},
     onChooseLibraryRoot: () -> Unit = {},
+    onDetectPlayer: () -> Unit = {},
+    onImportPlayerJson: () -> Unit = {},
 ) {
     val ownerField = field()
     val lanNameField = field()
@@ -59,6 +62,7 @@ internal class HomeScreen(
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             add(label(messages.text("home.library"), 11, C.green, true)); add(gap(9))
             add(label(messages.text("player.ownerUuidLabel"), 13, C.text, true)); add(gap(7)); add(ownerField)
+            add(gap(8)); add(playerProfileActions(actionButtons, onDetectPlayer, onImportPlayerJson))
             add(gap(12)); add(label(messages.text("player.lanNameLabel"), 13, C.text, true)); add(gap(7)); add(lanNameField)
             add(gap(7)); add(label(messages.text("player.lanNameHint"), 12, C.muted)); add(gap(12))
             add(horizontal(libraryWorlds, BlockButton(messages.text("action.openLibraryWorld")).also { actionButtons += it }.apply {

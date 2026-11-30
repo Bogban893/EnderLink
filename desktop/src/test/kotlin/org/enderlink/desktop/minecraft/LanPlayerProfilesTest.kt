@@ -1,6 +1,7 @@
 package org.enderlink.desktop.minecraft
 
 import org.enderlink.world.PlayerDataInspector
+import org.enderlink.minecraft.LauncherProfiles
 import org.enderlink.world.PlayerProfileChoice
 import org.enderlink.world.PlayerProfileConflictException
 import org.enderlink.world.WorldRepository
@@ -43,6 +44,38 @@ class LanPlayerProfilesTest {
 
     @Test
     fun `legacy world preserves both players across host and guest roles`() = roundTrip(modern = false)
+
+    @Test
+    fun `local unregistered launcher profiles preserve inventories when the world returns to its host`() {
+        val accounts = Files.writeString(root.resolve("TlauncherProfiles.json"), """
+            {"accounts":{
+              "a":{"type":"FREE","displayName":"PlayerA","uuid":"${hostA.toString().replace("-", "")}"},
+              "b":{"type":"FREE","displayName":"PlayerB","uuid":"$hostB"}
+            }}
+        """.trimIndent())
+        val profiles = LauncherProfiles.read(accounts).associateBy { it.name }
+        val a = profiles.getValue("PlayerA")
+        val b = profiles.getValue("PlayerB")
+        val source = Files.createDirectory(root.resolve("local-source"))
+        writeLevel(source, true, a.uuid, "minecraft:diamond")
+        writeProfile(source, true, a.uuid, "minecraft:diamond")
+        writeProfile(source, true, guestB, "minecraft:emerald")
+        val repo = WorldRepository(root.resolve("local-repository"))
+        repo.publishSingleplayer(source, a.uuid, PlayerDataInspector.offlineUuid(a.name))
+        val atB = MinecraftSaves.install(repo, root.resolve("local-saves-b"), "World",
+            owner = b.uuid, guest = PlayerDataInspector.offlineUuid(b.name)).directory
+        assertProfile(atB, true, b.uuid, "minecraft:emerald")
+        writeLevel(atB, true, b.uuid, "minecraft:iron_ingot")
+        writeProfile(atB, true, b.uuid, "minecraft:iron_ingot")
+        writeProfile(atB, true, guestA, "minecraft:gold_ingot")
+        repo.publishSingleplayer(atB, b.uuid, PlayerDataInspector.offlineUuid(b.name))
+        val atA = MinecraftSaves.install(repo, root.resolve("local-saves-a"), "World",
+            owner = a.uuid, guest = PlayerDataInspector.offlineUuid(a.name)).directory
+        assertProfile(atA, true, a.uuid, "minecraft:gold_ingot")
+        assertProfile(atA, true, guestB, "minecraft:iron_ingot")
+        assertProfile(source, true, a.uuid, "minecraft:diamond")
+        repo.verifyCurrent()
+    }
 
     private fun roundTrip(modern: Boolean) {
         val source = Files.createDirectory(root.resolve("source"))
