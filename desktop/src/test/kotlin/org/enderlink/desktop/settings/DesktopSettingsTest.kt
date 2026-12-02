@@ -80,10 +80,14 @@ class DesktopSettingsTest {
     }
 
     @Test
-    fun `coordinator address survives restart`() {
+    fun `legacy coordinator address is preserved as an unused setting`() {
         val path = root.resolve("desktop.properties")
-        DesktopSettings(path).save(DesktopPreferences(coordinatorUrl = " https://discovery.example "))
-        assertEquals("https://discovery.example", DesktopSettings(path).load().coordinatorUrl)
+        Files.writeString(path, "coordinatorUrl=https://discovery.example\n")
+        val settings = DesktopSettings(path)
+        settings.save(settings.load().copy(saveName = "World"))
+        val stored = Properties().apply { Files.newInputStream(path).use(::load) }
+        assertEquals("https://discovery.example", stored.getProperty("coordinatorUrl"))
+        assertEquals("World", DesktopSettings(path).load().saveName)
     }
 
     @Test

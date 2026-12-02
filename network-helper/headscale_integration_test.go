@@ -1,0 +1,463 @@
+//go:build integration && linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"tailscale.com/envknob"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
+)
+
+// This opt-in test uses a real pinned Headscale and its embedded DERP on loopback.
+// It verifies the common backend, not Wintun or system TUN routing.
+func TestHeadscaleCompatibility(t *testing.T) {
+	binary := os.Getenv("ENDERLINK_HEADSCALE_BINARY")
+	if binary == "" {
+		t.Fatal("set ENDERLINK_HEADSCALE_BINARY to the pinned Headscale 0.29.8 binary")
+	}
+	// Keep the Unix socket path below Linux's 108-byte limit.
+	dir, err := os.MkdirTemp("", "elnet-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	caPath, certPath, keyPath, roots := testCertificate(t, dir)
+	// Trust this test CA only inside this go test process, with normal TLS checks.
+	t.Setenv("SSL_CERT_FILE", caPath)
+	t.Setenv("SSL_CERT_DIR", t.TempDir())
+	port := freeTCPPort(t)
+	stun, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stunAddress := stun.LocalAddr().String()
+	stun.Close()
+	url := fmt.Sprintf("https://127.0.0.1:%d", port)
+	source, err := os.ReadFile("server/config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := filepath.Abs("server/policy.hujson")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacements := strings.NewReplacer(
+		"https://network.example.com", url,
+		"0.0.0.0:8443", fmt.Sprintf("127.0.0.1:%d", port),
+		"127.0.0.1:9090", "127.0.0.1:0", "127.0.0.1:50443", "127.0.0.1:0",
+		"0.0.0.0:3478", stunAddress,
+		"/var/lib/headscale", dir,
+		"/etc/headscale/policy.hujson", policy,
+		"/etc/headscale/certs/fullchain.pem", certPath,
+		"/etc/headscale/certs/privkey.pem", keyPath,
+	)
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(replacements.Replace(string(source))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI := func(args ...string) []byte {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		command := exec.CommandContext(ctx, binary, append([]string{"--config", configPath}, args...)...)
+		command.Env = headscaleTestEnvironment()
+		out, err := command.Output()
+		if err != nil {
+			// These commands return enrollment keys; never dump raw command output.
+			if failure, ok := err.(*exec.ExitError); ok && len(args) == 1 && args[0] == "configtest" {
+				t.Fatalf("Headscale configuration rejected: %s", failure.Stderr)
+			}
+			t.Fatalf("Headscale CLI %s failed: %v", args[0], err)
+		}
+		return out
+	}
+	runCLI("configtest")
+	start := func() *headscaleProcess {
+		t.Helper()
+		process := startHeadscale(t, binary, configPath, dir)
+		client := &http.Client{Timeout: time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
+		defer client.CloseIdleConnections()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			if response, err := client.Get(url + "/health"); err == nil {
+				response.Body.Close()
+				if response.StatusCode == http.StatusOK {
+					return process
+				}
+			}
+			select {
+			case <-process.done:
+				t.Fatalf("Headscale exited during startup: %v", process.err)
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		t.Fatal("Headscale did not become healthy on loopback")
+		return nil
+	}
+	process := start()
+	var user struct {
+		ID json.Number `json:"id"`
+	}
+	if err := json.Unmarshal(runCLI("users", "create", "prototype", "--output", "json"), &user); err != nil {
+		t.Fatal("cannot decode created user:", err)
+	}
+	if user.ID == "" {
+		t.Fatal("Headscale returned an empty user ID")
+	}
+	enroll := func() string {
+		t.Helper()
+		var result struct {
+			Key string `json:"key"`
+		}
+		if err := json.Unmarshal(runCLI("preauthkeys", "create", "--user", string(user.ID), "--expiration", "1h", "--output", "json"), &result); err != nil || result.Key == "" {
+			t.Fatal("cannot decode enrollment key")
+		}
+		return result.Key
+	}
+	newClient := func(name, state, key string) *tsnet.Server {
+		t.Helper()
+		srv := newNode(config{ControlURL: url, Hostname: name, StateDirectory: state}, key, nil)
+		t.Cleanup(func() { _ = srv.Close() })
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if _, err := srv.Up(ctx); err != nil {
+			message := err.Error()
+			if key != "" {
+				message = strings.ReplaceAll(message, key, "[redacted]")
+			}
+			t.Fatalf("client %s could not enroll: %s", name, message)
+		}
+		lc, err := srv.LocalClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		derps, err := lc.CurrentDERPMap(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(derps.Regions) != 1 || derps.Regions[901] == nil {
+			t.Fatal("server supplied unexpected/public DERP regions")
+		}
+		return srv
+	}
+	// The engine debug knob disables its UDP sockets: traffic must use our DERP.
+	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
+	stateA := filepath.Join(dir, "client-a")
+	a := newClient("pc-a", stateA, enroll())
+	b := newClient("pc-b", filepath.Join(dir, "client-b"), enroll())
+	ipA, _ := a.TailscaleIPs()
+	ipB, _ := b.TailscaleIPs()
+	idA := nodeIdentity(t, a)
+	prefix := netip.MustParsePrefix("100.120.0.0/24")
+	if !prefix.Contains(ipA) || !prefix.Contains(ipB) || ipA == ipB {
+		t.Fatal("invalid or duplicate IPv4 assignment")
+	}
+	t.Log("checking TCP and UDP through private DERP")
+	checkBackendTraffic(t, a, b)
+	checkDERPRoute(t, a, ipB)
+	t.Log("checking client restart without an enrollment key")
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = newClient("pc-a", stateA, "")
+	restored, _ := a.TailscaleIPs()
+	if restored != ipA || nodeIdentity(t, a) != idA {
+		t.Fatal("IPv4 or node identity changed after restart")
+	}
+	checkBackendTraffic(t, a, b)
+	checkDERPRoute(t, a, ipB)
+	t.Log("checking server restart while both clients stay running")
+	process.stop(t)
+	process = start()
+	restored, _ = a.TailscaleIPs()
+	if restored != ipA {
+		t.Fatal("IPv4 changed after server restart")
+	}
+	checkDERPRoute(t, a, ipB)
+	checkBackendTraffic(t, a, b)
+	t.Log("checking reenrollment-free client restart after server recovery")
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = newClient("pc-a", stateA, "")
+	restored, _ = a.TailscaleIPs()
+	if restored != ipA || nodeIdentity(t, a) != idA {
+		t.Fatal("IPv4 or node identity changed after server recovery")
+	}
+	checkDERPRoute(t, a, ipB)
+	checkBackendTraffic(t, a, b)
+}
+
+func nodeIdentity(t *testing.T, srv *tsnet.Server) tailcfg.StableNodeID {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	lc, err := srv.LocalClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := lc.StatusWithoutPeers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Self == nil || status.Self.ID == "" {
+		t.Fatal("missing node identity")
+	}
+	return status.Self.ID
+}
+
+type headscaleProcess struct {
+	command *exec.Cmd
+	done    chan struct{}
+	err     error // Read only after done closes.
+}
+
+func startHeadscale(t *testing.T, binary, configPath, dir string) *headscaleProcess {
+	t.Helper()
+	log, err := os.OpenFile(filepath.Join(dir, "headscale.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	process := &headscaleProcess{command: exec.Command(binary, "--config", configPath, "serve"), done: make(chan struct{})}
+	process.command.Env = headscaleTestEnvironment()
+	process.command.Stdout, process.command.Stderr = log, log
+	if err := process.command.Start(); err != nil {
+		log.Close()
+		t.Fatal(err)
+	}
+	go func() { process.err = process.command.Wait(); log.Close(); close(process.done) }()
+	t.Cleanup(func() { process.stop(t) })
+	return process
+}
+
+func headscaleTestEnvironment() []string {
+	var environment []string
+	for _, entry := range os.Environ() {
+		// A developer's server settings must never redirect this test's storage,
+		// keys, listener or policy to a real installation.
+		if !strings.HasPrefix(entry, "HEADSCALE_") {
+			environment = append(environment, entry)
+		}
+	}
+	return environment
+}
+
+func (p *headscaleProcess) stop(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.done:
+		return
+	default:
+	}
+	_ = p.command.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-p.done:
+	case <-time.After(5 * time.Second):
+		_ = p.command.Process.Kill()
+		select {
+		case <-p.done:
+		case <-time.After(5 * time.Second):
+			t.Error("Headscale did not exit after Kill")
+		}
+	}
+}
+
+type testAuthority struct {
+	key         *ecdsa.PrivateKey
+	certificate *x509.Certificate
+	pem         []byte
+}
+
+// x509 caches system roots per process. Reuse this ephemeral test authority so
+// repeated tests (-count) can trust new leaves without modifying the OS store.
+var integrationAuthority = sync.OnceValues(func() (*testAuthority, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "EnderLink integration CA"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return nil, err
+	}
+	certificate, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	return &testAuthority{key, certificate, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}, nil
+})
+
+func testCertificate(t *testing.T, dir string) (string, string, string, *x509.CertPool) {
+	t.Helper()
+	authority, err := integrationAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "EnderLink local test"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, authority.certificate, &key.PublicKey, authority.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), authority.pem...)
+	privateKey, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath, certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	for path, data := range map[string][]byte{
+		caPath: authority.pem, certPath: cert,
+		keyPath: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKey}),
+	} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(authority.certificate)
+	return caPath, certPath, keyPath, roots
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+func checkDERPRoute(t *testing.T, from *tsnet.Server, peer netip.Addr) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	lc, err := from.LocalClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		attempt, stop := context.WithTimeout(ctx, 2*time.Second)
+		result, err := lc.Ping(attempt, peer, tailcfg.PingDisco)
+		stop()
+		if err == nil && result.Err == "" && result.DERPRegionID == 901 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("private DERP route did not recover: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func checkBackendTraffic(t *testing.T, from, to *tsnet.Server) {
+	t.Helper()
+	ip, _ := to.TailscaleIPs()
+	// Each attempt gets a fresh destination port: restarting a client resets its
+	// ephemeral port allocator, while the other endpoint may retain TCP TIME_WAIT.
+	tcp, err := to.Listen("tcp4", net.JoinHostPort(ip.String(), "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	address := tcp.Addr().String()
+	udp, err := to.ListenPacket("udp4", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	errors := make(chan error, 2)
+	go func() {
+		conn, err := tcp.Accept()
+		if err != nil {
+			errors <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		var data [32]byte
+		_, err = io.ReadFull(conn, data[:])
+		if err == nil {
+			_, err = conn.Write(data[:])
+		}
+		errors <- err
+	}()
+	go func() {
+		_ = udp.SetDeadline(time.Now().Add(10 * time.Second))
+		var data [32]byte
+		n, peer, err := udp.ReadFrom(data[:])
+		if err == nil {
+			_, err = udp.WriteTo(data[:n], peer)
+		}
+		errors <- err
+	}()
+	for _, network := range []string{"tcp4", "udp4"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		conn, err := from.Dial(ctx, network, address)
+		cancel()
+		if err != nil {
+			t.Fatal(network, err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		request := bytes.Repeat([]byte{0x42}, 32)
+		_, err = conn.Write(request)
+		if err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		response := make([]byte, len(request))
+		_, err = io.ReadFull(conn, response)
+		conn.Close()
+		if err != nil || !bytes.Equal(response, request) {
+			t.Fatalf("%s payload failed: %v", network, err)
+		}
+	}
+	for range 2 {
+		select {
+		case err := <-errors:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("echo worker did not stop")
+		}
+	}
+}

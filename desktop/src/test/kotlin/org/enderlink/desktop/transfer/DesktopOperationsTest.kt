@@ -2,6 +2,7 @@ package org.enderlink.desktop.transfer
 
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.desktop.minecraft.MinecraftSaves
+import org.enderlink.desktop.minecraft.ManagedSaveState
 import org.enderlink.network.RemoteTransferException
 import org.enderlink.network.TransferRejectedException
 import org.enderlink.world.WorldRepository
@@ -9,6 +10,7 @@ import org.enderlink.worldtransfer.WorldTransferStats
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
 import java.net.ServerSocket
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,11 +28,27 @@ class DesktopOperationsTest {
     @TempDir lateinit var root: Path
 
     @Test
+    fun `successful publication is tracked even when the subsequent connection fails`() {
+        val saves = Files.createDirectory(root.resolve("saves"))
+        val source = Files.createDirectory(saves.resolve("World"))
+        Files.writeString(source.resolve("level.dat"), "played world")
+        val repo = WorldRepository(root.resolve("repository"))
+        val unavailablePort = ServerSocket(0).use { it.localPort }
+        assertFailsWith<IOException> {
+            DesktopOperations().apply { begin() }.send(repo, source,
+                TransferTarget(host = "127.0.0.1", port = unavailablePort), {}, { _, _ -> }, savesDirectory = saves)
+        }
+        assertTrue(MinecraftSaves.tracks(repo, saves, "World"))
+        assertEquals(ManagedSaveState.UNCHANGED, MinecraftSaves.inspectManaged(repo, saves).single().state)
+        assertEquals("played world", Files.readString(source.resolve("level.dat")))
+    }
+
+    @Test
     fun `publication failure stays distinct from a network failure`() {
         val repository = WorldRepository(root.resolve("repository"))
         val failure = assertFailsWith<WorldPublicationException> {
-            DesktopOperations(root.resolve("profile")).send(repository, root.resolve("missing-world"),
-                TransferTarget(Route.LOCAL, host = "127.0.0.1", port = 1), {}, { _, _ -> })
+            DesktopOperations().send(repository, root.resolve("missing-world"),
+                TransferTarget(host = "127.0.0.1", port = 1), {}, { _, _ -> })
         }
         assertTrue(failure.cause != null)
     }
@@ -49,19 +67,19 @@ class DesktopOperationsTest {
         val executor = Executors.newSingleThreadExecutor()
         try {
             val incoming = executor.submit<WorldTransferStats> {
-                DesktopOperations(root.resolve("receiver-profile")).apply { begin() }.receive(
-                    receiver, TransferTarget(Route.LOCAL, port = port),
+                DesktopOperations().apply { begin() }.receive(
+                    receiver, TransferTarget(port = port),
                     { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> },
-                ) { offered, peerId ->
+                ) { offered ->
                     assertTrue(offered.entries.isNotEmpty())
-                    assertEquals(null, peerId)
+
                     approved.set(true)
                     true
                 }
             }
             assertTrue(waiting.await(5, TimeUnit.SECONDS))
-            val stats = DesktopOperations(root.resolve("sender-profile")).apply { begin() }.send(
-                sender, source, TransferTarget(Route.LOCAL, host = "127.0.0.1", port = port), {}, { _, _ -> },
+            val stats = DesktopOperations().apply { begin() }.send(
+                sender, source, TransferTarget(host = "127.0.0.1", port = port), {}, { _, _ -> },
             )
             assertTrue(stats.transferredBytes >= 300_000)
             assertEquals(sender.current()!!.versionId, incoming.get(5, TimeUnit.SECONDS).versionId)
@@ -77,14 +95,14 @@ class DesktopOperationsTest {
             val nextPort = ServerSocket(0).use { it.localPort }
             val waitingAgain = CountDownLatch(1)
             val nextIncoming = executor.submit<WorldTransferStats> {
-                DesktopOperations(root.resolve("receiver-profile")).apply { begin() }.receive(
-                    receiver, TransferTarget(Route.LOCAL, port = nextPort),
+                DesktopOperations().apply { begin() }.receive(
+                    receiver, TransferTarget(port = nextPort),
                     { if (it == messages.text("transfer.waiting", nextPort.toString())) waitingAgain.countDown() }, { _, _ -> },
                 )
             }
             assertTrue(waitingAgain.await(5, TimeUnit.SECONDS))
-            val delta = DesktopOperations(root.resolve("sender-profile")).apply { begin() }.send(
-                sender, source, TransferTarget(Route.LOCAL, host = "127.0.0.1", port = nextPort), {}, { _, _ -> },
+            val delta = DesktopOperations().apply { begin() }.send(
+                sender, source, TransferTarget(host = "127.0.0.1", port = nextPort), {}, { _, _ -> },
             )
             nextIncoming.get(5, TimeUnit.SECONDS)
             assertTrue(delta.transferredBytes < stats.transferredBytes)
@@ -98,7 +116,7 @@ class DesktopOperationsTest {
     @Test
     fun `cancel closes waiting tcp listener`() {
         val receiver = WorldRepository(root.resolve("receiver"))
-        val operations = DesktopOperations(root.resolve("profile"))
+        val operations = DesktopOperations()
         operations.begin()
         val port = ServerSocket(0).use { it.localPort }
         val waiting = CountDownLatch(1)
@@ -106,7 +124,7 @@ class DesktopOperationsTest {
         try {
             val incoming = executor.submit<Result<WorldTransferStats>> {
                 runCatching {
-                    operations.receive(receiver, TransferTarget(Route.LOCAL, port = port),
+                    operations.receive(receiver, TransferTarget(port = port),
                         { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> })
                 }
             }
@@ -131,21 +149,20 @@ class DesktopOperationsTest {
         try {
             val incoming = executor.submit<Result<WorldTransferStats>> {
                 runCatching {
-                    DesktopOperations(root.resolve("receiver-profile")).apply { begin() }.receive(
-                        receiver, TransferTarget(Route.LOCAL, port = port),
+                    DesktopOperations().apply { begin() }.receive(
+                        receiver, TransferTarget(port = port),
                         { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() },
                         { _, _ -> },
-                    ) { offered, peerId ->
+                    ) { offered ->
                         assertEquals(sender.current()!!.versionId, offered.versionId)
-                        assertEquals(null, peerId)
                         false
                     }
                 }
             }
             assertTrue(waiting.await(5, TimeUnit.SECONDS))
             assertFailsWith<RemoteTransferException> {
-                DesktopOperations(root.resolve("sender-profile")).apply { begin() }.send(
-                    sender, null, TransferTarget(Route.LOCAL, host = "127.0.0.1", port = port), {}, { _, _ -> })
+                DesktopOperations().apply { begin() }.send(
+                    sender, null, TransferTarget(host = "127.0.0.1", port = port), {}, { _, _ -> })
             }
             assertTrue(incoming.get(5, TimeUnit.SECONDS).exceptionOrNull() is TransferRejectedException)
             assertEquals(null, receiver.current())
@@ -164,8 +181,8 @@ class DesktopOperationsTest {
         val a = WorldRepository(root.resolve("A"))
         val b = WorldRepository(root.resolve("B"))
         val c = WorldRepository(root.resolve("C"))
-        val sender = DesktopOperations(root.resolve("sender-profile"))
-        val receiver = DesktopOperations(root.resolve("receiver-profile"))
+        val sender = DesktopOperations()
+        val receiver = DesktopOperations()
         val executor = Executors.newSingleThreadExecutor()
         try {
             fun forward(from: WorldRepository, to: WorldRepository, sourcePath: Path?) {
@@ -173,12 +190,12 @@ class DesktopOperationsTest {
                 val waiting = CountDownLatch(1)
                 receiver.begin()
                 val incoming = executor.submit<WorldTransferStats> {
-                    receiver.receive(to, TransferTarget(Route.LOCAL, port = port),
+                    receiver.receive(to, TransferTarget(port = port),
                         { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> })
                 }
                 assertTrue(waiting.await(5, TimeUnit.SECONDS))
                 sender.begin()
-                sender.send(from, sourcePath, TransferTarget(Route.LOCAL, host = "127.0.0.1", port = port),
+                sender.send(from, sourcePath, TransferTarget(host = "127.0.0.1", port = port),
                     {}, { _, _ -> })
                 incoming.get(5, TimeUnit.SECONDS)
             }
@@ -220,14 +237,14 @@ class DesktopOperationsTest {
         val executor = Executors.newSingleThreadExecutor()
         try {
             val incoming = executor.submit<WorldTransferStats> {
-                DesktopOperations(root.resolve("receiver-profile")).apply { begin() }.receive(
-                    receiver, TransferTarget(Route.LOCAL, port = port),
+                DesktopOperations().apply { begin() }.receive(
+                    receiver, TransferTarget(port = port),
                     { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> },
                 )
             }
             assertTrue(waiting.await(5, TimeUnit.SECONDS))
-            val sent = DesktopOperations(root.resolve("sender-profile")).apply { begin() }.send(
-                sender, null, TransferTarget(Route.LOCAL, host = "127.0.0.1", port = port), {}, { _, _ -> },
+            val sent = DesktopOperations().apply { begin() }.send(
+                sender, null, TransferTarget(host = "127.0.0.1", port = port), {}, { _, _ -> },
             )
             val received = incoming.get(5, TimeUnit.SECONDS)
             assertTrue(sent.reusedBytes >= 256 * 1024)
