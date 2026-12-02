@@ -128,6 +128,12 @@ Minecraft пока подключайте явно по виртуальному
 подсети одинаково измените Headscale `prefixes.v4`, policy, клиентский `ipv4_prefix`
 и параметры `Start-Probe.ps1`. DNS и маршрут по умолчанию помощник не меняет.
 
+Windows-адаптер получает отдельный GUID при каждом запуске; идентификатор узла и
+виртуальный IP сохраняются в `state_directory` независимо от GUID адаптера.
+Старая сборка могла использовать фиксированный GUID Tailscale и завершаться с
+`Failed to initiate stub device creation` / `0x800700B7`, если он уже занят.
+Обновите EXE, сохранив конфигурацию и состояние; удалять драйверы других VPN не нужно.
+
 ## Linux
 
 Нужны `/dev/net/tun`, `iproute2` и `CAP_NET_ADMIN` (для первого ручного теста — `sudo`).
@@ -175,3 +181,18 @@ ENDERLINK_HEADSCALE_BINARY="$fixture" go test -race -tags integration \
 при заблокированном прямом UDP, после сна и при отказе сервера. Также остаются
 групповая изоляция, LAN-обнаружение и проверка всего исходящего трафика.
 До этих результатов B18 остаётся открытой.
+
+Отдельная регрессионная проверка Windows занимает тестовый GUID первым адаптером
+и проверяет создание второго адаптера EnderLink. Она не подключается к Headscale,
+не назначает IP и не добавляет маршруты; созданные адаптеры закрываются после теста.
+Нужны свободная подсеть `100.120.0.0/24`, Wintun из собранного пакета и
+PowerShell от имени администратора. Из `network-helper`:
+
+```powershell
+go test -c -tags integration -o .\build\wintun-tests\adapter-tests.exe .
+Copy-Item .\build\windows-amd64\wintun.dll .\build\wintun-tests\
+$env:ENDERLINK_WINTUN_TEST = '1'
+.\build\wintun-tests\adapter-tests.exe -test.run TestWindowsAdapterDoesNotReuseDefaultGUID -test.v -test.timeout 60s
+```
+
+Без `ENDERLINK_WINTUN_TEST=1` эта проверка пропускается и сеть ОС не меняется.

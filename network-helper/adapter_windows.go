@@ -30,7 +30,9 @@ func openAdapter(name string, prefix netip.Prefix) (*systemAdapter, error) {
 	if err := checkRouteConflict(prefix, existing); err != nil {
 		return nil, err
 	}
-	device, err := tun.CreateTUN(name, 1280)
+	// tstun.init sets CreateTUN's default GUID to the installed Tailscale
+	// adapter's GUID. Explicit nil requests a new GUID owned by this process.
+	device, err := tun.CreateTUNWithRequestedGUID(name, nil, 1280)
 	if err != nil {
 		return nil, fmt.Errorf("create Wintun adapter (Administrator rights and bundled wintun.dll required): %w", err)
 	}
