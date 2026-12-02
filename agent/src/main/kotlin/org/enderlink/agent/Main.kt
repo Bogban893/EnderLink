@@ -9,7 +9,9 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
-private const val HELP = """EnderLink agent — локальный Vanilla Java сервер
+private const val HELP = """EnderLink agent — локальный сервер и общий сетевой агент
+  network --help
+  network-service --state <каталог> — постоянный сетевой процесс с локальным API
   host --repository <каталог> --server-dir <каталог> --jar <server.jar> [--version <ID>] [--java <путь>]
   host-service --repository <каталог> --server-dir <каталог> --jar <server.jar> [--version <ID>] [--java <путь>]
   tunnel-host --peer <имя> [--profile <каталог>] [--target-host <адрес>] [--target-port <порт>]
@@ -23,6 +25,16 @@ server.properties. Мир копируется из проверенной ве�
 fun main(args: Array<String>) {
     if (args.isEmpty() || args.contentEquals(arrayOf("--help"))) { println(HELP); return }
     try {
+        if (args[0] == "network") { org.enderlink.agent.network.NetworkCommand.execute(args.drop(1).toTypedArray()); return }
+        if (args[0] == "network-service") {
+            require(args.size == 3 && args[1] == "--state") { "Укажите network-service --state <каталог>" }
+            org.enderlink.agent.network.NetworkAgentServer(Path.of(args[2]).toAbsolutePath().normalize()).use { server ->
+                val hook = Thread({ server.close() }, "enderlink-network-exit")
+                Runtime.getRuntime().addShutdownHook(hook)
+                try { server.serve() } finally { runCatching { Runtime.getRuntime().removeShutdownHook(hook) } }
+            }
+            return
+        }
         val command = args[0]
         val allowed = when (command) {
             "host", "host-service" -> setOf("--repository", "--server-dir", "--jar", "--version", "--java")

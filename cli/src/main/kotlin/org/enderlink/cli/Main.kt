@@ -17,6 +17,8 @@ private val profileCommands = setOf("id", "add", "friends", "remove")
 private val localWorldCommands = setOf("world-publish", "world-status", "world-versions", "world-checkout", "world-import-owner")
 private val commands = networkCommands + profileCommands + localWorldCommands
 private const val HELP = """EnderLink — чат, файлы и версии мира по TCP или через интернет (iroh)
+Встроенная сеть:
+  network --help — подключение, выбор сервера и состояние общего сетевого агента
 Интерактивный интерфейс:
   tui — панели, команды, версии и передача миров
 TCP:
@@ -139,6 +141,10 @@ fun main(args: Array<String>) {
         println(HELP); return
     }
     try {
+        if (args.firstOrNull() == "network") {
+            org.enderlink.agent.network.NetworkCommand.execute(args.drop(1).toTypedArray())
+            return
+        }
         if (args.firstOrNull() == "tui") {
             if (args.contentEquals(arrayOf("tui", "--help"))) {
                 println("cli tui — интерактивные панели и командная строка\n" +

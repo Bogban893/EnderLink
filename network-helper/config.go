@@ -22,6 +22,7 @@ type config struct {
 	AuthKeyFile           string `json:"auth_key_file"`
 	ConnectTimeoutSeconds int    `json:"connect_timeout_seconds"`
 	AllowInsecureHTTP     bool   `json:"allow_insecure_http"`
+	TLSCAFile             string `json:"tls_ca_file"`
 	prefix                netip.Prefix
 }
 
@@ -69,6 +70,9 @@ func loadConfig(path string) (config, error) {
 	base, err := filepath.Abs(filepath.Dir(path))
 	if err != nil {
 		return c, err
+	}
+	if c.TLSCAFile != "" && !filepath.IsAbs(c.TLSCAFile) {
+		c.TLSCAFile = filepath.Join(base, c.TLSCAFile)
 	}
 	if c.StateDirectory == "" {
 		userConfig, err := os.UserConfigDir()

@@ -46,6 +46,7 @@ class DesktopScreensTest {
             SendScreen({}, {}, {}).panel,
             ReceiveScreen({}, {}, {}, {}).panel,
             ServerScreen({}, {}, {}, {}).panel,
+            NetworkScreen({}, {}, {}, {}, {}, {}, {}).panel,
         )
         for (page in pages) {
             val pane = scroll(page)

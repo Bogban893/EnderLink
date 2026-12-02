@@ -47,14 +47,14 @@ func TestConfigRejectsUnsafeOrAmbiguousSettings(t *testing.T) {
 func TestConfigPathsAreRelativeToConfigNotWorkingDirectory(t *testing.T) {
 	base := t.TempDir()
 	path := filepath.Join(base, "config.json")
-	if err := os.WriteFile(path, []byte(`{"control_url":"https://network.example.com","hostname":"pc-a","state_directory":"state","auth_key_file":"enroll.key"}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"control_url":"https://network.example.com","hostname":"pc-a","state_directory":"state","auth_key_file":"enroll.key","tls_ca_file":"ca.pem"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	c, err := loadConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.StateDirectory != filepath.Join(base, "state") || c.AuthKeyFile != filepath.Join(base, "enroll.key") {
+	if c.StateDirectory != filepath.Join(base, "state") || c.AuthKeyFile != filepath.Join(base, "enroll.key") || c.TLSCAFile != filepath.Join(base, "ca.pem") {
 		t.Fatalf("paths: %+v", c)
 	}
 }

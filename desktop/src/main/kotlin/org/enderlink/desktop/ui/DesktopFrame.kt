@@ -32,6 +32,8 @@ import org.enderlink.desktop.ui.screens.ReceiveScreen
 import org.enderlink.desktop.ui.screens.SendScreen
 import org.enderlink.desktop.ui.screens.ServerScreen
 import org.enderlink.desktop.presentation.DesktopController
+import org.enderlink.desktop.presentation.NetworkController
+import org.enderlink.desktop.ui.screens.NetworkScreen
 
 internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${DesktopBuild.label}") {
     private val cards = JPanel(CardLayout()).apply { isOpaque = false }
@@ -54,10 +56,14 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
     val serverScreen = ServerScreen({ controller.chooseDirectory(it) }, { controller.chooseFile(it) },
         { controller.servers.startServer() }, { controller.servers.stopServer() })
+    val networkScreen: NetworkScreen = NetworkScreen({ networkController.selectServer() }, { networkController.resetServer() },
+        { networkController.save() }, { networkController.save(connect = true) }, { networkController.disconnect() },
+        { networkController.importConfig() }, { networkController.chooseFile(it) })
     private val actionButtons = homeScreen.actionButtons + sendScreen.actionButtons +
         receiveScreen.actionButtons + serverScreen.actionButtons
     private val cancelButtons = sendScreen.cancelButtons + receiveScreen.cancelButtons
     private val controller = DesktopController(this)
+    private val networkController: NetworkController = NetworkController(networkScreen, this)
     private val serverTimer = Timer(1000) { controller.servers.watchServer() }
 
     init {
@@ -79,9 +85,11 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         serverScreen.stopButton.isEnabled = false
         serverTimer.start()
         controller.start()
+        networkController.start()
     }
 
     override fun dispose() {
+        networkController.close()
         serverTimer.stop()
         super.dispose()
     }
@@ -125,7 +133,7 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         top.add(gap(48))
         for ((id, title) in listOf(
             "home" to messages.text("nav.home"), "send" to messages.text("nav.send"), "receive" to messages.text("nav.receive"),
-            "server" to messages.text("nav.server"),
+            "network" to messages.text("nav.network"), "server" to messages.text("nav.server"),
         )) {
             val button = JButton(title).apply {
                 font = font(14, true); foreground = C.muted; background = C.sidebar
@@ -164,6 +172,7 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         cards.add(scroll(sendScreen.panel), "send")
         cards.add(scroll(receiveScreen.panel), "receive")
         cards.add(scroll(serverScreen.panel), "server")
+        cards.add(scroll(networkScreen.panel), "network")
         add(cards, BorderLayout.CENTER)
         repositoryField.addFocusListener(object : FocusAdapter() {
             override fun focusLost(e: FocusEvent) { controller.saveSettings(); controller.refreshStatus() }
