@@ -13,7 +13,10 @@ IP. Подходят пары **Linux ↔ Linux** и **Windows 10/11 x64 ↔ Lin
   `/dev/net/tun` и `iproute2`. Для сборки на Linux нужен Go 1.27.4.
 - Первый Linux-ПК одновременно служит клиентом и держит тестовый Headscale/DERP. Для
   стенда нужны Docker Compose, Python 3 и OpenSSL. Оба ПК должны видеть его
-  текущий LAN IPv4. На Linux разрешите входящие TCP 8443 и UDP 3478 из LAN.
+  текущий LAN IPv4. Docker Compose публикует на нём TCP 8443 и UDP 3478.
+  Отдельное правило UFW для этих контейнерных портов обычно не требуется:
+  Docker обрабатывает опубликованный трафик до правил UFW. Не пробрасывайте
+  эти порты на домашнем роутере для LAN-теста.
 - Используйте **копию** мира Minecraft, закройте её перед публикацией. На обоих
   ПК заранее запишите путь к `saves` нужного лаунчера и UUID своих игроков.
 - Остановите прежние `Start-LAN`/`start-linux.sh`. Если уже работает старая
@@ -65,7 +68,15 @@ python3 network-helper/scripts/lan-stand.py enroll 1 linux
 
 В командах `enroll` замените `1` ID пользователя из `users list`. Убедитесь, что
 `docker compose -p enderlink-lan -f network-helper/build/lan-stand/server/compose.yaml ps`
-показывает работающий Headscale. Для двух Linux-ПК первый берёт
+показывает работающий Headscale и публикацию TCP 8443/UDP 3478. Со второго
+Linux-ПК проверьте HTTPS до LAN-адреса сервера, указав свой путь к тестовому CA:
+
+```bash
+curl --fail --cacert /путь/к/lan-ca.pem https://192.168.10.25:8443/health
+```
+
+Успешный ответ подтверждает TCP и TLS; доступность UDP и саму связь между
+клиентами проверяйте после подключения. Для двух Linux-ПК первый берёт
 `network-helper/build/lan-stand/clients/linux/`, второй — `clients/linux2/`.
 Для Windows ↔ Linux используйте `clients/windows/` и `clients/linux/`.
 На другой компьютер переносите **только его** клиентскую папку. В каждой должны
