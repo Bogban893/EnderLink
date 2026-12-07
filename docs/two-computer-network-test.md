@@ -1,8 +1,9 @@
-# Проверка EnderLink на двух компьютерах: Windows и Linux
+# Проверка EnderLink на двух компьютерах
 
 Эта инструкция проверяет текущий прототип в одной локальной сети: запуск VPN из
 Desktop, системные адаптеры, TCP/UDP, ручную передачу мира и игру по виртуальному
-IP. Нужны Windows 10/11 x64 и Linux x64. Белый IP для этого теста не нужен.
+IP. Подходят пары **Linux ↔ Linux** и **Windows 10/11 x64 ↔ Linux x64**.
+Белый IP для этого теста не нужен.
 Группы пока не подключены к VPN и интерфейсам; их изоляцию здесь проверить нельзя.
 
 ## 1. Подготовка
@@ -10,7 +11,7 @@ IP. Нужны Windows 10/11 x64 и Linux x64. Белый IP для этого �
 - На обоих ПК используйте один и тот же коммит (`git rev-parse --short HEAD`).
   Нужны Java 21 и графическая сессия; на Linux также `pkexec`, polkit-agent,
   `/dev/net/tun` и `iproute2`. Для сборки на Linux нужен Go 1.27.4.
-- Linux-ПК одновременно служит клиентом и держит тестовый Headscale/DERP. Для
+- Первый Linux-ПК одновременно служит клиентом и держит тестовый Headscale/DERP. Для
   стенда нужны Docker Compose, Python 3 и OpenSSL. Оба ПК должны видеть его
   текущий LAN IPv4. На Linux разрешите входящие TCP 8443 и UDP 3478 из LAN.
 - Используйте **копию** мира Minecraft, закройте её перед публикацией. На обоих
@@ -19,20 +20,23 @@ IP. Нужны Windows 10/11 x64 и Linux x64. Белый IP для этого �
   версия общего агента, выполните её `cli network shutdown` до замены пакета:
   закрытие окна Desktop само по себе сеть не останавливает.
 
-На Linux из корня репозитория соберите полный ZIP и локальные скрипты:
+На первом Linux-ПК из корня репозитория соберите полный ZIP и локальные скрипты:
 
 ```bash
 ./gradlew :desktop:releaseDist
 ./gradlew :desktop:installDist :cli:installDist
 ```
 
-На Windows скопируйте ZIP из `desktop/build/distributions/` и распакуйте его.
-Отдельно скопируйте **всю** папку `network-helper/build/windows-amd64/` с
-`Start-Probe.ps1` и `enderlink-network.exe`. В ZIP Desktop есть EXE и Wintun DLL
-для подключения, но скрипт проверки портов в него не входит. Для команд CLI
-в Windows-клоне при необходимости выполните `.\gradlew.bat :cli:installDist`.
-Запускайте `.\bin\desktop.bat` из распакованного ZIP, на Linux —
-`desktop/build/install/desktop/bin/desktop`.
+Для пары Linux ↔ Linux скопируйте ZIP из `desktop/build/distributions/` на второй
+Linux-ПК, распакуйте и запускайте `bin/desktop` внутри него. Отдельно скопируйте
+папку `network-helper/build/linux-amd64/` для команды `probe-server`.
+На первом ПК запускайте `desktop/build/install/desktop/bin/desktop`.
+
+Для пары Windows ↔ Linux перенесите ZIP на Windows и распакуйте его. Отдельно
+скопируйте **всю** папку `network-helper/build/windows-amd64/` с
+`Start-Probe.ps1` и `enderlink-network.exe`: в ZIP есть EXE и Wintun DLL, но
+скрипта проверки портов нет. Для команд CLI в Windows-клоне при необходимости
+выполните `.\gradlew.bat :cli:installDist`. Запускайте `.\bin\desktop.bat` из ZIP.
 
 ## 2. Создание LAN-сервера и регистраций
 
@@ -43,15 +47,29 @@ python3 network-helper/scripts/lan-stand.py prepare 192.168.10.25
 python3 network-helper/scripts/lan-stand.py start
 docker compose -p enderlink-lan -f network-helper/build/lan-stand/server/compose.yaml exec headscale headscale users create prototype
 docker compose -p enderlink-lan -f network-helper/build/lan-stand/server/compose.yaml exec headscale headscale users list
+```
+
+Затем создайте **два разных** одноразовых ключа. Для двух Linux-ПК:
+
+```bash
+python3 network-helper/scripts/lan-stand.py enroll 1 linux
+python3 network-helper/scripts/lan-stand.py enroll 1 linux2
+```
+
+Для Windows ↔ Linux:
+
+```bash
 python3 network-helper/scripts/lan-stand.py enroll 1 windows
 python3 network-helper/scripts/lan-stand.py enroll 1 linux
 ```
 
 В командах `enroll` замените `1` ID пользователя из `users list`. Убедитесь, что
 `docker compose -p enderlink-lan -f network-helper/build/lan-stand/server/compose.yaml ps`
-показывает работающий Headscale. На Windows перенесите **только** папку
-`network-helper/build/lan-stand/clients/windows/`; Linux использует
-`clients/linux/`. В каждой должны остаться рядом `config.json`, `lan-ca.pem` и
+показывает работающий Headscale. Для двух Linux-ПК первый берёт
+`network-helper/build/lan-stand/clients/linux/`, второй — `clients/linux2/`.
+Для Windows ↔ Linux используйте `clients/windows/` и `clients/linux/`.
+На другой компьютер переносите **только его** клиентскую папку. В каждой должны
+остаться рядом `config.json`, `lan-ca.pem` и
 свой `enroll.key`. Не копируйте серверный каталог, CA-ключ или клиентскую папку
 другого ПК. Всё внутри `network-helper/build/lan-stand/` приватно и не идёт в Git.
 
@@ -60,7 +78,7 @@ python3 network-helper/scripts/lan-stand.py enroll 1 linux
 На каждом ПК запустите Desktop обычным пользователем. На экране **Сеть**:
 
 1. Нажмите **Импортировать config.json** и выберите файл **своего** ПК.
-2. Нажмите **Подключиться**. На Windows подтвердите UAC, на Linux — polkit.
+2. Нажмите **Подключиться**. На Windows подтвердите UAC, на каждом Linux — polkit.
    Повышенные права получает нативный помощник, не окно Desktop.
 3. Дождитесь `READY`, запишите виртуальный IPv4 и убедитесь, что у ПК разные IP.
    `READY` означает готовность локального адаптера, а не связь между ПК.
@@ -70,6 +88,29 @@ python3 network-helper/scripts/lan-stand.py enroll 1 linux
 проверьте LAN IP сервера и импорт своего `lan-ca.pem` вместе с `config.json`.
 
 ## 4. TCP/UDP и маршрут
+
+### Если оба ПК на Linux
+
+На принимающем ПК разрешите входящие TCP/UDP 25571 из `100.120.0.0/24` и
+запустите из папки скопированного Linux-пакета, подставив **его** виртуальный IP:
+
+```bash
+./enderlink-network probe-server --bind 100.120.0.2:25571
+```
+
+На другом ПК в Desktop введите `100.120.0.2:25571` и нажмите
+**Проверить TCP/UDP**. Альтернатива при собранном CLI:
+
+```bash
+./cli/build/install/cli/bin/cli network probe --peer 100.120.0.2:25571
+```
+
+Ожидается успех TCP **и** UDP. Затем поменяйте ПК ролями: остановите первый
+`probe-server`, запустите его на виртуальном IP другого Linux-ПК и проверьте
+обратное направление. Порт второго ПК также разрешите только из виртуальной
+подсети. Команда `probe-server` — отдельный процесс; работающий GUI не закрывайте.
+
+### Если ПК на Windows и Linux
 
 На Windows откройте административный PowerShell **в папке `windows-amd64`**.
 Подставьте её виртуальный IP из `READY`:
@@ -95,8 +136,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-Probe.ps1 -Address 1
 ./network-helper/build/linux-amd64/enderlink-network probe-server --bind 100.120.0.1:25571
 ```
 
-На Windows запустите проверку из экрана **Сеть** с адресом Linux. После обмена
-подождите до пяти секунд и посмотрите маршрут `DIRECT` или `DERP` на экране либо
+На Windows запустите проверку из экрана **Сеть** с адресом Linux.
+
+### После проверки в обоих направлениях
+
+Подождите до пяти секунд и посмотрите маршрут `DIRECT` или `DERP` на экране либо
 через `cli network status`. Запишите фактическое значение; пустой список сам по
 себе не означает отказ связи. `peer_count` и `READY` также не доказывают TCP/UDP.
 Если один протокол не прошёл, сначала проверьте брандмауэр принимающего ПК.

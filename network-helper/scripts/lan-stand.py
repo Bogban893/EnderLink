@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STAND = ROOT / "build" / "lan-stand"
 SERVER = STAND / "server"
 CLIENTS = STAND / "clients"
+CLIENT_NAMES = ("windows", "linux", "linux2")
 
 
 def run(*args, capture=False, quiet=False):
@@ -64,7 +65,8 @@ def certificate(ip, create_ca):
             str(cert), quiet=True)
         os.replace(key, certs / "privkey.pem")
         os.replace(cert, certs / "fullchain.pem")
-    for client in (CLIENTS / "windows", CLIENTS / "linux"):
+    for client in (CLIENTS / name for name in CLIENT_NAMES):
+        client.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ca_cert, client / "lan-ca.pem")
 
 
@@ -73,7 +75,8 @@ def write_address(ip, port):
     template = (ROOT / "server" / "config.example.yaml").read_text(encoding="utf-8")
     (SERVER / "config.yaml").write_text(
         template.replace("https://network.example.com", url), encoding="utf-8")
-    for name in ("windows", "linux"):
+    for name in CLIENT_NAMES:
+        (CLIENTS / name).mkdir(parents=True, exist_ok=True)
         path = CLIENTS / name / "config.json"
         config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
             "hostname": f"enderlink-lan-{name}",
@@ -96,7 +99,7 @@ def prepare(ip, port):
     if STAND.exists():
         raise RuntimeError(f"{STAND} already exists; use renew after stopping the server")
     SERVER.mkdir(parents=True)
-    for name in ("windows", "linux"):
+    for name in CLIENT_NAMES:
         (CLIENTS / name).mkdir(parents=True)
     shutil.copyfile(ROOT / "server" / "policy.hujson", SERVER / "policy.hujson")
     template = (ROOT / "server" / "compose.yaml").read_text(encoding="utf-8")
@@ -126,6 +129,19 @@ def renew(ip, port):
 
 def enroll(user, client):
     config_path = CLIENTS / client / "config.json"
+    if client == "linux2" and not config_path.is_file():
+        # Older LAN stands have only windows/linux. Add the second Linux profile
+        # without replacing the existing client state or server trust.
+        existing = CLIENTS / "linux" / "config.json"
+        ca_cert = STAND / "ca" / "lan-ca.pem"
+        if not existing.is_file() or not ca_cert.is_file():
+            raise RuntimeError("prepare the LAN stand first")
+        config = json.loads(existing.read_text(encoding="utf-8"))
+        config.update(hostname="enderlink-lan-linux2", state_directory="state",
+                      auth_key_file="enroll.key")
+        config_path.parent.mkdir(parents=True)
+        config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        shutil.copyfile(ca_cert, config_path.parent / "lan-ca.pem")
     if not config_path.is_file():
         raise RuntimeError("prepare the LAN stand first")
     key_name = json.loads(config_path.read_text(encoding="utf-8")).get("auth_key_file", "")
@@ -156,7 +172,7 @@ def main():
     commands.add_parser("stop")
     command = commands.add_parser("enroll")
     command.add_argument("user_id")
-    command.add_argument("client", choices=("windows", "linux"))
+    command.add_argument("client", choices=CLIENT_NAMES)
     args = parser.parse_args()
     if args.command in ("prepare", "renew") and not 1 <= args.port <= 65535:
         parser.error("port must be in 1..65535")
