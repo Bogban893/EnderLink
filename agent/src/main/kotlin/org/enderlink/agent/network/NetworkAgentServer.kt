@@ -91,6 +91,7 @@ class NetworkAgentServer(
                         "import_config" -> service.importConfig(Path.of(request.string("path")))
                         "connect" -> service.connect()
                         "disconnect" -> service.disconnect()
+                        "probe" -> service.probe(request.string("peer"))
                         "shutdown" -> { shutdown = true; service.snapshot() }
                         else -> throw IOException("Неизвестная команда локального API")
                     }
@@ -112,16 +113,26 @@ class NetworkAgentServer(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        var failure: Exception? = null
+        fun cleanup(action: () -> Unit) {
+            try { action() }
+            catch (e: Exception) {
+                val previous = failure
+                if (previous == null) failure = e else previous.addSuppressed(e)
+            }
+        }
         try {
-            listener.close()
-            service.close()
+            cleanup { listener.close() }
+            cleanup { service.close() }
+            clients.forEach { cleanup { it.close() } }
+            cleanup { workers.shutdownNow() }
+            cleanup { Files.deleteIfExists(directory.resolve("endpoint.json")) }
+            cleanup { lock.release() }
+            cleanup { lockChannel.close() }
         } finally {
-            clients.forEach { runCatching { it.close() } }
-            workers.shutdownNow()
-            Files.deleteIfExists(directory.resolve("endpoint.json"))
-            lock.release(); lockChannel.close()
             readyToExit.countDown()
         }
+        failure?.let { throw if (it is IOException) it else IOException("Не удалось полностью остановить сетевой агент", it) }
     }
 }
 

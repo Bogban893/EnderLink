@@ -14,9 +14,22 @@ public final class FakeNetworkHelper {
         } else if (!mode.equals("slow")) {
             emit(control, "{\"version\":1,\"event\":\"ready\",\"ipv4\":\"100.120.0.10\",\"peer_count\":1}");
         }
-        while (!Files.exists(control.resolve("stop")) &&
-               System.currentTimeMillis() - Files.getLastModifiedTime(control.resolve("lease")).toMillis() < 20000) {
-            Thread.sleep(25);
+        if (mode.equals("routes") || mode.equals("invalid-routes")) {
+            Thread.sleep(350);
+            String route = mode.equals("routes") ? "DIRECT" : "UNSUPPORTED";
+            emit(control, "{\"version\":1,\"event\":\"status\",\"ipv4\":\"100.120.0.10\",\"peer_count\":1,\"routes\":[{\"ipv4\":\"100.120.0.2\",\"route\":\"" + route + "\"}]}");
+        }
+        if (mode.equals("crash")) {
+            Thread.sleep(600);
+            System.exit(17);
+        }
+        if (mode.equals("hang-stop")) {
+            while (!Files.exists(control.resolve("release"))) Thread.sleep(25);
+        } else {
+            while (!Files.exists(control.resolve("stop")) &&
+                   System.currentTimeMillis() - Files.getLastModifiedTime(control.resolve("lease")).toMillis() < 20000) {
+                Thread.sleep(25);
+            }
         }
         Files.writeString(control.resolve("cleanup-complete"), "yes");
         emit(control, "{\"version\":1,\"event\":\"stopped\"}");

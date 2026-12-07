@@ -4,6 +4,9 @@ import org.enderlink.network.discovery.DiscoveryClient
 import org.enderlink.network.discovery.DiscoveryProtocol
 import org.enderlink.network.discovery.DiscoveryRequest
 import org.enderlink.network.discovery.Presence
+import org.enderlink.network.groups.GroupClient
+import org.enderlink.network.groups.GroupProtocol
+import org.enderlink.network.groups.GroupRequest
 import org.enderlink.network.iroh.IrohProfile
 import org.junit.jupiter.api.io.TempDir
 import java.net.URI
@@ -16,6 +19,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.test.assertFailsWith
+import java.io.IOException
 
 class CoordinatorServiceTest {
     @TempDir lateinit var root: Path
@@ -74,6 +79,68 @@ class CoordinatorServiceTest {
                     assertEquals(200, post(signed))
                     assertEquals(401, post(signed))
                     assertTrue(valid.isNotEmpty())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `group API persists accepted membership and only creator changes it`() {
+        val groupsPath = root.resolve("server/groups.dat")
+        IrohProfile.open(root.resolve("A")).use { a ->
+            IrohProfile.open(root.resolve("B")).use { b ->
+                IrohProfile.open(root.resolve("C")).use { c ->
+                    lateinit var groupId: String
+                    CoordinatorService.open(groupsPath = groupsPath).use { service ->
+                        service.start()
+                        val client = GroupClient(URI("http://127.0.0.1:${service.port}/"))
+                        groupId = client.create(a, "Наши миры").groups.single().id
+                        assertFailsWith<IOException> { client.invite(b, groupId, c.id) }
+                        client.invite(a, groupId, b.id)
+                        val invitation = client.list(b).groups.single()
+                        assertEquals(false, invitation.accepted)
+                        assertTrue(invitation.members.isEmpty())
+                        assertTrue(invitation.invited.isEmpty())
+                        assertTrue(client.list(a).allowedPeers.isEmpty())
+                        client.accept(b, groupId)
+                        assertEquals(setOf(b.id), client.list(a).allowedPeers)
+                        assertEquals(setOf(a.id), client.list(b).allowedPeers)
+                        assertTrue(client.list(c).groups.isEmpty())
+                    }
+                    CoordinatorService.open(groupsPath = groupsPath).use { service ->
+                        service.start()
+                        val client = GroupClient(URI("http://127.0.0.1:${service.port}/"))
+                        assertEquals(setOf(a.id), client.list(b).allowedPeers)
+                        client.revoke(a, groupId, b.id)
+                        assertTrue(client.list(b).groups.isEmpty())
+                        assertTrue(client.list(a).allowedPeers.isEmpty())
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `group API rejects forged signature replay and old protocol`() {
+        CoordinatorService.open(groupsPath = root.resolve("groups.dat")).use { service ->
+            service.start()
+            val base = URI("http://127.0.0.1:${service.port}/")
+            val http = HttpClient.newHttpClient()
+            IrohProfile.open(root.resolve("A")).use { a ->
+                IrohProfile.open(root.resolve("B")).use { b ->
+                    fun challenge(): ByteArray = http.send(HttpRequest.newBuilder(base.resolve("challenge")).GET().build(),
+                        HttpResponse.BodyHandlers.ofByteArray()).body()
+                    fun post(body: ByteArray): Int = http.send(HttpRequest.newBuilder(base.resolve("groups"))
+                        .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
+                        HttpResponse.BodyHandlers.ofByteArray()).statusCode()
+                    val payload = GroupProtocol.encode(GroupRequest(GroupRequest.Operation.CREATE, challenge(), a.id,
+                        name = "Группа"))
+                    assertEquals(400, post(GroupProtocol.signed(payload, b.signProof(payload))))
+                    val valid = GroupProtocol.signed(payload, a.signProof(payload))
+                    assertEquals(200, post(valid))
+                    assertEquals(401, post(valid))
+                    val legacy = DiscoveryProtocol.encode(DiscoveryRequest(DiscoveryRequest.Operation.REGISTER, challenge(), a.id))
+                    assertEquals(400, post(GroupProtocol.signed(legacy, a.signProof(legacy))))
                 }
             }
         }

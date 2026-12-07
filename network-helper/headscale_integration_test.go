@@ -62,8 +62,12 @@ func TestHeadscaleCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy, err := filepath.Abs("server/policy.hujson")
+	policySource, err := os.ReadFile("server/policy.hujson")
 	if err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(dir, "policy.hujson")
+	if err := os.WriteFile(policy, policySource, 0600); err != nil {
 		t.Fatal(err)
 	}
 	replacements := strings.NewReplacer(
@@ -211,6 +215,122 @@ func TestHeadscaleCompatibility(t *testing.T) {
 	}
 	checkDERPRoute(t, a, ipB)
 	checkBackendTraffic(t, a, b)
+	t.Log("checking two overlapping groups and ACL revocation")
+	c := newClient("pc-c", filepath.Join(dir, "client-c"), enroll())
+	ipC, _ := c.TailscaleIPs()
+	if !prefix.Contains(ipC) || ipC == ipA || ipC == ipB {
+		t.Fatal("third node received an invalid or duplicate IPv4 address")
+	}
+	waitPeerVisibility(t, a, ipC, true)
+	waitPeerVisibility(t, b, ipC, true)
+	applyACLPolicy(t, runCLI, process, policy, [][2]netip.Addr{{ipA, ipB}})
+	waitPeerVisibility(t, a, ipC, false)
+	waitPeerVisibility(t, b, ipC, false)
+	checkBlockedUDP(t, a, c)
+	applyACLPolicy(t, runCLI, process, policy, [][2]netip.Addr{{ipA, ipB}, {ipB, ipC}})
+	waitPeerVisibility(t, b, ipC, true)
+	checkBackendTraffic(t, b, c)
+	checkBlockedUDP(t, a, c)
+	applyACLPolicy(t, runCLI, process, policy, [][2]netip.Addr{{ipB, ipC}})
+	waitPeerVisibility(t, a, ipB, false)
+	checkBlockedUDP(t, a, b)
+	checkBackendTraffic(t, b, c)
+	process.stop(t)
+	process = start()
+	waitPeerVisibility(t, a, ipB, false)
+	waitPeerVisibility(t, b, ipC, true)
+	checkBlockedUDP(t, a, b)
+	checkBackendTraffic(t, b, c)
+}
+
+func applyACLPolicy(t *testing.T, runCLI func(...string) []byte, process *headscaleProcess,
+	path string, pairs [][2]netip.Addr) {
+	t.Helper()
+	type rule struct {
+		Action string   `json:"action"`
+		Src    []string `json:"src"`
+		Dst    []string `json:"dst"`
+	}
+	var rules []rule
+	for _, pair := range pairs {
+		for _, direction := range [][2]netip.Addr{pair, {pair[1], pair[0]}} {
+			rules = append(rules, rule{"accept", []string{direction[0].String() + "/32"},
+				[]string{direction[1].String() + "/32:*"}})
+		}
+	}
+	data, err := json.Marshal(struct {
+		ACLs []rule `json:"acls"`
+	}{rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := path + ".pending"
+	if err := os.WriteFile(pending, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI("policy", "check", "--file", pending)
+	if err := os.Rename(pending, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := process.command.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitPeerVisibility(t *testing.T, from *tsnet.Server, peer netip.Addr, visible bool) {
+	t.Helper()
+	lc, err := from.LocalClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		status, err := lc.Status(ctx)
+		cancel()
+		if err == nil {
+			found := false
+			for _, candidate := range status.Peer {
+				for _, address := range candidate.TailscaleIPs {
+					found = found || address == peer
+				}
+			}
+			if found == visible {
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("peer %s visibility did not become %v", peer, visible)
+}
+
+func checkBlockedUDP(t *testing.T, from, to *tsnet.Server) {
+	t.Helper()
+	ip, _ := to.TailscaleIPs()
+	listener, err := to.ListenPacket("udp4", net.JoinHostPort(ip.String(), "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	conn, err := from.Dial(ctx, "udp4", listener.LocalAddr().String())
+	cancel()
+	if err == nil {
+		_, err = conn.Write([]byte("blocked"))
+		conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := listener.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var data [16]byte
+	if n, _, err := listener.ReadFrom(data[:]); err == nil {
+		t.Fatalf("revoked peer delivered %d UDP bytes", n)
+	} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+		t.Fatal(err)
+	}
 }
 
 func nodeIdentity(t *testing.T, srv *tsnet.Server) tailcfg.StableNodeID {
@@ -376,8 +496,19 @@ func checkDERPRoute(t *testing.T, from *tsnet.Server, peer netip.Addr) {
 	for {
 		attempt, stop := context.WithTimeout(ctx, 2*time.Second)
 		result, err := lc.Ping(attempt, peer, tailcfg.PingDisco)
-		stop()
+		var observed bool
 		if err == nil && result.Err == "" && result.DERPRegionID == 901 {
+			status, statusErr := lc.Status(attempt)
+			if statusErr == nil {
+				for _, route := range peerRoutes(status, netip.MustParsePrefix("100.120.0.0/24")) {
+					if route["ipv4"] == peer.String() && route["route"] == "DERP" {
+						observed = true
+					}
+				}
+			}
+		}
+		stop()
+		if observed {
 			return
 		}
 		select {

@@ -68,6 +68,8 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
 
     fun disconnect() = submit { client.disconnect() }
 
+    fun probe() = submit { client.probe(view.probePeer.text.trim()) }
+
     fun importConfig() {
         val chooser = JFileChooser().apply { dialogTitle = messages.text("vpn.importConfig"); fileSelectionMode = JFileChooser.FILES_ONLY }
         if (chooser.showOpenDialog(parent) == JFileChooser.APPROVE_OPTION) {

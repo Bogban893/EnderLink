@@ -28,6 +28,7 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
     fun configure(settings: NetworkSettings) = request("configure") { add("settings", networkJson.toJsonTree(settings)) }
     fun connect() = request("connect")
     fun disconnect() = request("disconnect")
+    fun probe(peer: String) = request("probe") { addProperty("peer", peer) }
     fun importConfig(path: Path) = request("import_config") { addProperty("path", path.toAbsolutePath().normalize().toString()) }
     fun shutdown() = request("shutdown")
 
@@ -44,7 +45,7 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
         try {
             if (closed) throw IOException("Клиент агента закрыт")
             socket.connect(InetSocketAddress("127.0.0.1", port), 1500)
-            socket.soTimeout = 12000
+            socket.soTimeout = if (command == "probe") 16000 else 12000
             writeFrame(DataOutputStream(socket.getOutputStream()), request.toString())
             val response = jsonObject(readFrame(DataInputStream(socket.getInputStream())))
             if (response.number("version") != 1L) throw IOException("Unsupported local API version")

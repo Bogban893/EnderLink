@@ -146,7 +146,7 @@ func run(ctx context.Context, c config, emit func(any) error) (result error) {
 			if current.BackendState != "Running" || !hasIP(current.TailscaleIPs, ip) {
 				return errors.New("network identity or backend state changed; restart the helper to reconfigure the adapter")
 			}
-			if err := emit(map[string]any{"version": 1, "event": "status", "backend": current.BackendState, "peer_count": len(current.Peer), "ipv4": ip.String(), "adapter": c.Adapter, "prefix": c.IPv4Prefix}); err != nil {
+			if err := emit(map[string]any{"version": 1, "event": "status", "backend": current.BackendState, "peer_count": len(current.Peer), "ipv4": ip.String(), "adapter": c.Adapter, "prefix": c.IPv4Prefix, "routes": peerRoutes(current, c.prefix)}); err != nil {
 				return err
 			}
 		}

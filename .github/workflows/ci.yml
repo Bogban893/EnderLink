@@ -17,3 +17,25 @@ jobs:
 
       - name: Build
         run: ./gradlew build # Автоматически запускает тесты
+
+  windows_jvm:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - name: Check Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Windows PowerShell 5.1 is required for launcher test'
+          }
+
+      - name: Build and test JVM modules on Windows
+        shell: powershell
+        run: .\gradlew.bat build

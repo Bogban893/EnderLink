@@ -7,6 +7,7 @@ import java.nio.file.Path
 object NetworkCommand {
     private const val HELP = """EnderLink network — общий сетевой агент
   network status | connect | disconnect | watch | shutdown
+  network probe --peer <виртуальный IPv4:порт> — проверить TCP и UDP до участника
   network server --address <IP/домен[:порт] или https://адрес>
   network default
   network import --config <config.json> — сохранить существующую регистрацию
@@ -27,6 +28,7 @@ shutdown останавливает общий агент и сеть для в�
         val allowed = when (args[0]) {
             "server" -> setOf("--address")
             "import" -> setOf("--config")
+            "probe" -> setOf("--peer")
             "configure" -> setOf("--helper", "--hostname", "--key-file", "--ca-file", "--prefix", "--auto-connect")
             "status", "connect", "disconnect", "watch", "shutdown", "default" -> emptySet()
             else -> throw IllegalArgumentException(HELP)
@@ -42,6 +44,7 @@ shutdown останавливает общий агент и сеть для в�
                 "import" -> client.importConfig(Path.of(requireNotNull(options["--config"]) { "Укажите --config" }))
                 "connect" -> client.connect()
                 "disconnect" -> client.disconnect()
+                "probe" -> client.probe(requireNotNull(options["--peer"]) { "Укажите --peer" })
                 "shutdown" -> client.shutdown()
                 "configure" -> {
                     val settings = initial.settings

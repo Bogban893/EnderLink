@@ -16,6 +16,7 @@ internal class NetworkScreen(
     onSave: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
+    onProbe: () -> Unit,
     onImport: () -> Unit,
     onChooseFile: (JTextField) -> Unit,
 ) {
@@ -29,6 +30,10 @@ internal class NetworkScreen(
     val autoConnect = JCheckBox(messages.text("vpn.autoConnect")).apply { isOpaque = false; foreground = C.text }
     val stateLabel = label(messages.text("vpn.startingAgent"), 15, C.muted)
     val details = label(" ", 13, C.muted)
+    val routeResults = javax.swing.JTextArea().apply {
+        isEditable = false; isOpaque = false; foreground = C.muted; lineWrap = true; wrapStyleWord = true
+        font = font(12); alignmentX = 0f
+    }
     val errorLabel = javax.swing.JTextArea().apply {
         isEditable = false; isOpaque = false; foreground = C.red; lineWrap = true; wrapStyleWord = true
         font = font(13); alignmentX = 0f
@@ -36,15 +41,23 @@ internal class NetworkScreen(
     private val settingButtons = mutableListOf<JButton>()
     val connectButton = BlockButton(messages.text("vpn.connect"), true).apply { addActionListener { onConnect() } }
     val disconnectButton = BlockButton(messages.text("vpn.disconnect")).apply { addActionListener { onDisconnect() } }
+    val probePeer = field()
+    val probeButton = BlockButton(messages.text("vpn.probe")).apply { addActionListener { onProbe() } }
+    val probeResult = javax.swing.JTextArea().apply {
+        isEditable = false; isOpaque = false; foreground = C.muted; lineWrap = true; wrapStyleWord = true
+        font = font(13); alignmentX = 0f
+    }
     private var latest: NetworkSnapshot? = null
     private var busy = true
 
     val panel: JPanel = page(messages.text("vpn.title"), messages.text("vpn.description")).apply {
         add(Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            add(stateLabel); add(gap(10)); add(details); add(gap(10)); add(errorLabel)
+            add(stateLabel); add(gap(10)); add(details); add(gap(8)); add(routeResults); add(gap(10)); add(errorLabel)
             add(gap(12)); add(horizontal(connectButton, disconnectButton))
             add(gap(10)); add(label(messages.text("vpn.backgroundHint"), 12, C.muted))
+            add(gap(14)); add(label(messages.text("vpn.probePeer"), 13, C.text, true))
+            add(gap(6)); add(horizontal(probePeer, probeButton)); add(gap(6)); add(probeResult)
         }); add(gap(18))
         add(Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -102,6 +115,23 @@ internal class NetworkScreen(
             else -> messages.text("vpn.defaultUnavailable")
         }
         errorLabel.text = snapshot.error
+        routeResults.text = if (snapshot.state == "READY") {
+            if (snapshot.routes.isEmpty()) messages.text("vpn.noObservedRoutes") else {
+                val shown = snapshot.routes.take(8).joinToString("\n") { route ->
+                    messages.text("vpn.routeLine", route.ipv4, messages.text("vpn.route.${route.route.lowercase()}"))
+                }
+                val more = snapshot.routes.size - 8
+                messages.text("vpn.routesTitle") + "\n" + shown +
+                    if (more > 0) "\n" + messages.text("vpn.moreRoutes", more.toString()) else ""
+            }
+        } else " "
+        probeResult.text = snapshot.lastProbe?.let { result ->
+            when (result.state) {
+                "CHECKING" -> messages.text("vpn.probeChecking", result.peer)
+                "REACHABLE" -> messages.text("vpn.probeReachable", result.peer)
+                else -> messages.text("vpn.probeFailed", result.peer, result.message)
+            }
+        } ?: " "
         refreshEnabled()
     }
 
@@ -116,5 +146,7 @@ internal class NetworkScreen(
         address.isEnabled = idle && !useDefault.isSelected
         connectButton.isEnabled = idle && latest?.settings?.selectedServer?.isNotBlank() == true
         disconnectButton.isEnabled = !busy && latest?.active == true && latest?.state != "DISCONNECTING"
+        probePeer.isEnabled = !busy && latest?.state == "READY"
+        probeButton.isEnabled = probePeer.isEnabled
     }
 }

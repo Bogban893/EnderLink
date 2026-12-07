@@ -58,6 +58,7 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         { controller.servers.startServer() }, { controller.servers.stopServer() })
     val networkScreen: NetworkScreen = NetworkScreen({ networkController.selectServer() }, { networkController.resetServer() },
         { networkController.save() }, { networkController.save(connect = true) }, { networkController.disconnect() },
+        { networkController.probe() },
         { networkController.importConfig() }, { networkController.chooseFile(it) })
     private val actionButtons = homeScreen.actionButtons + sendScreen.actionButtons +
         receiveScreen.actionButtons + serverScreen.actionButtons
