@@ -1,0 +1,140 @@
+package org.enderlink.agent.network
+
+import java.io.IOException
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.Properties
+import java.util.UUID
+
+data class NetworkSettings(
+    val useDefaultServer: Boolean = true,
+    val customServer: String = "",
+    val helperExecutable: String = "",
+    val autoConnect: Boolean = false,
+    val hostname: String = "",
+    val authKeyFile: String = "",
+    val tlsCaFile: String = "",
+    val ipv4Prefix: String = "100.120.0.0/24",
+    val stateDirectory: String = "",
+    val selectedServer: String = "",
+    val defaultServer: String = "",
+)
+
+/** Deployment supplies the public endpoint; no fictitious server or public Tailscale fallback. */
+object NetworkDefaults {
+    fun directory(): Path = Path.of(System.getProperty("user.home"), ".enderlink", "network-agent")
+    fun server(): String {
+        val properties = Properties().apply {
+            NetworkDefaults::class.java.getResourceAsStream("/enderlink-network.properties")?.use(::load)
+        }
+        return (System.getProperty("enderlink.network.server") ?: properties.getProperty("server", ""))
+            .trim().takeIf(String::isNotEmpty)?.let(::normalizeNetworkServer).orEmpty()
+    }
+}
+
+fun normalizeNetworkServer(input: String): String {
+    val value = input.trim()
+    if (value.isBlank() || value.length > 2048) throw IOException("Укажите IP или домен сервера сети")
+    val uri = try { URI(if (value.contains("://")) value else "https://$value") }
+        catch (_: Exception) { throw IOException("Некорректный адрес сервера сети") }
+    if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.rawUserInfo != null || uri.rawQuery != null ||
+        uri.rawFragment != null || uri.rawPath !in listOf("", "/") || (uri.port != -1 && uri.port !in 1..65535)) {
+        throw IOException("Укажите HTTPS-сервер: IP или домен и необязательный порт, без пути и пароля")
+    }
+    return URI("https", null, uri.host.lowercase(), if (uri.port == 443) -1 else uri.port, null, null, null).toASCIIString()
+}
+
+internal class NetworkSettingsStore(private val directory: Path, private val defaultServer: String = NetworkDefaults.server()) {
+    private val file = directory.resolve("settings.json")
+    private var data = if (Files.exists(file)) readPrivateJson(file, 256 * 1024) else com.google.gson.JsonObject()
+    private var persisted = data.deepCopy()
+
+    fun current(): NetworkSettings {
+        val useDefault = data.bool("useDefaultServer", true)
+        val custom = data.string("customServer")
+        val server = if (useDefault) defaultServer else normalizeNetworkServer(custom)
+        val profile = data.getAsJsonObject("profiles")?.getAsJsonObject(serverId(server)) ?: com.google.gson.JsonObject()
+        return NetworkSettings(useDefault, custom, data.string("helperExecutable"), data.bool("autoConnect"),
+            profile.string("hostname", "enderlink-" + UUID.nameUUIDFromBytes(directory.toString().toByteArray()).toString().take(8)),
+            profile.string("authKeyFile"), profile.string("tlsCaFile"), profile.string("ipv4Prefix", "100.120.0.0/24"),
+            profile.string("stateDirectory", directory.resolve("servers").resolve(serverId(server)).resolve("state").toString()),
+            server, defaultServer)
+    }
+
+    fun select(useDefault: Boolean, address: String): NetworkSettings {
+        val custom = if (useDefault) data.string("customServer") else normalizeNetworkServer(address)
+        data.addProperty("useDefaultServer", useDefault)
+        data.addProperty("customServer", custom)
+        persist()
+        return current()
+    }
+
+    fun configure(settings: NetworkSettings): NetworkSettings {
+        val current = current()
+        if (settings.selectedServer != current.selectedServer) throw IOException("Сервер изменился; обновите настройки перед сохранением")
+        if (!Regex("[a-zA-Z0-9][a-zA-Z0-9-]{0,62}").matches(settings.hostname)) throw IOException("Имя компьютера: 1–63 латинских буквы, цифры и дефис")
+        if (!validPrefix(settings.ipv4Prefix))
+            throw IOException("Укажите подсеть /16–/30 внутри 100.64.0.0/10, совпадающую с Headscale")
+        for (path in listOf(settings.helperExecutable, settings.authKeyFile, settings.tlsCaFile)) {
+            if (path.isNotBlank() && (!Path.of(path).isAbsolute || !Files.isRegularFile(Path.of(path)))) throw IOException("Выберите существующий файл: $path")
+        }
+        val profiles = data.getAsJsonObject("profiles") ?: com.google.gson.JsonObject().also { data.add("profiles", it) }
+        if (profiles.size() >= 128 && !profiles.has(serverId(current.selectedServer))) throw IOException("Слишком много сохранённых серверов")
+        profiles.add(serverId(current.selectedServer), networkJson.toJsonTree(settings.copy(stateDirectory = current.stateDirectory)))
+        data.addProperty("helperExecutable", settings.helperExecutable)
+        data.addProperty("autoConnect", settings.autoConnect)
+        persist()
+        return current()
+    }
+
+    fun importConfig(path: Path): NetworkSettings {
+        val source = readPrivateJson(path)
+        val server = normalizeNetworkServer(source.string("control_url"))
+        fun resolve(field: String): String = source.string(field).takeIf(String::isNotBlank)?.let {
+            path.parent.resolve(it).normalize().toAbsolutePath().toString()
+        }.orEmpty()
+        val state = resolve("state_directory").ifBlank { throw IOException("Для сохранения регистрации укажите state_directory в импортируемом config.json") }
+        val profiles = data.getAsJsonObject("profiles")
+        if (profiles != null && profiles.size() >= 128 && !profiles.has(serverId(server))) throw IOException("Слишком много сохранённых серверов")
+        profiles?.entrySet()?.forEach { (id, value) ->
+            if (id != serverId(server) && value.asJsonObject.string("stateDirectory") == state)
+                throw IOException("Этот каталог регистрации уже используется другим сервером")
+        }
+        val before = data.deepCopy()
+        try {
+            data.addProperty("useDefaultServer", false)
+            data.addProperty("customServer", server)
+            val profile = profiles ?: com.google.gson.JsonObject().also { data.add("profiles", it) }
+            profile.add(serverId(server), com.google.gson.JsonObject().apply { addProperty("stateDirectory", state) })
+            val current = current()
+            val ca = resolve("tls_ca_file").ifBlank {
+                path.parent.resolve("lan-ca.cer").takeIf(Files::isRegularFile)?.toString().orEmpty()
+            }
+            return configure(current.copy(hostname = source.string("hostname", current.hostname),
+                authKeyFile = resolve("auth_key_file"), tlsCaFile = ca, ipv4Prefix = source.string("ipv4_prefix", current.ipv4Prefix)))
+        } catch (e: Exception) { data = before; throw e }
+    }
+
+    private fun persist() {
+        try {
+            if (data.toString().toByteArray().size > 256 * 1024) throw IOException("Настройки сети превышают предел 256 КиБ")
+            writePrivateJson(file, data); persisted = data.deepCopy()
+        }
+        catch (e: Exception) { data = persisted.deepCopy(); throw e }
+    }
+    private fun serverId(server: String) = MessageDigest.getInstance("SHA-256").digest(server.toByteArray()).joinToString("") { "%02x".format(it) }
+
+    private fun validPrefix(prefix: String): Boolean {
+        val parts = prefix.split('/')
+        if (parts.size != 2) return false
+        val bits = parts[1].toIntOrNull()?.takeIf { it in 16..30 } ?: return false
+        val octets = parts[0].split('.').map { part ->
+            part.toIntOrNull()?.takeIf { it in 0..255 && it.toString() == part } ?: return false
+        }
+        if (octets.size != 4 || octets[0] != 100 || octets[1] !in 64..127) return false
+        val ip = octets.fold(0L) { acc, octet -> (acc shl 8) or octet.toLong() }
+        return ip and ((1L shl (32 - bits)) - 1) == 0L
+    }
+}

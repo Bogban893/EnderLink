@@ -4,8 +4,8 @@ import org.enderlink.desktop.i18n.messages
 import org.enderlink.desktop.transfer.DesktopOperations
 import org.enderlink.desktop.transfer.WorldPublicationException
 import org.enderlink.desktop.minecraft.MinecraftSaves
+import org.enderlink.desktop.minecraft.MinecraftWorlds
 import org.enderlink.desktop.minecraft.ManagedSaveState
-import org.enderlink.desktop.transfer.Route
 import org.enderlink.desktop.transfer.TransferTarget
 import org.enderlink.desktop.settings.DesktopPreferences
 import org.enderlink.desktop.settings.DesktopSettings
@@ -15,13 +15,13 @@ import org.enderlink.desktop.ui.DesktopFrame
 import org.enderlink.desktop.ui.dialogs.DesktopDialogs
 import org.enderlink.desktop.ui.shortId
 import org.enderlink.desktop.ui.size
-import org.enderlink.network.iroh.IrohProfile
+import org.enderlink.minecraft.LauncherProfiles
+import org.enderlink.minecraft.LauncherProfileDiscovery
 import org.enderlink.network.RemoteTransferException
 import org.enderlink.network.TransferFailureClassifier
 import org.enderlink.network.TransferFailureKind
 import org.enderlink.network.TransferDiagnostics
 import org.enderlink.network.TransferRejectedException
-import org.enderlink.network.discovery.DiscoveryClient
 import org.enderlink.world.PlayerDataInspector
 import org.enderlink.world.PlayerProfileChoice
 import org.enderlink.world.PlayerProfileConflictException
@@ -33,14 +33,12 @@ import org.enderlink.worldtransfer.ParentFingerprint
 import org.enderlink.worldtransfer.WorldTransferPhase
 import org.enderlink.worldtransfer.WorldTransferTimeoutException
 import java.io.IOException
-import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import javax.swing.JRadioButton
 import javax.swing.SwingUtilities
 
 /** Coordinates desktop actions; screens only collect input and display results. */
@@ -58,6 +56,7 @@ internal class DesktopController(
     private val knownRepositories = linkedSetOf<String>()
     private val chooserDirectories = linkedMapOf<String, String>()
     private var displayedRepositories = emptyList<String>()
+    private var displayedMinecraftWorlds = emptyList<Path>()
     private val progress = TransferProgressPresenter(view.sendScreen, view.receiveScreen)
     private val jobs = DesktopJobs(
         setBusy = view::setBusy,
@@ -78,8 +77,6 @@ internal class DesktopController(
             worldStates[activeRepositoryPath] = WorldUiState(preferences.saveName, preferences.parentFingerprint)
         }
         view.repositoryField.text = preferences.repository
-        view.friendsScreen.coordinatorUrl.text = preferences.coordinatorUrl
-        operations.coordinatorUrl = preferences.coordinatorUrl
         view.homeScreen.libraryRootField.text = preferences.libraryRoot
         view.receiveScreen.savesField.text = preferences.saves
         view.receiveScreen.saveNameField.text = preferences.saveName
@@ -93,17 +90,21 @@ internal class DesktopController(
         view.serverScreen.serverBaseField.text = preferences.serverBase
         view.serverScreen.jarField.text = preferences.jar
         lastParentFingerprint = worldStates[activeRepositoryPath]?.parentFingerprint ?: preferences.parentFingerprint
+        val profileDirectories = playerProfileDirectories(preferences.saves)
         jobs.run(messages.text("repository.reading"), {
             val library = DesktopWorldLibrary(Path.of(preferences.libraryRoot))
             library.prepare(Path.of(preferences.saves))
             val existing = preferences.repository.takeIf(String::isNotBlank)?.let(Path::of)
                 ?: library.repositories().firstOrNull()
-            (existing ?: library.create()) to if (existing == null) availableSaveName(Path.of(preferences.saves), preferences.saveName,
+            val saveName = if (existing == null) availableSaveName(Path.of(preferences.saves), preferences.saveName,
                 preferences.worldStates.values.map(WorldUiState::saveName).toSet())
                 else preferences.saveName
-        }) { (selected, saveName) ->
+            Triple(existing ?: library.create(), saveName,
+                if (preferences.ownerUuid.isBlank()) LauncherProfiles.discover(profileDirectories) else null)
+        }) { (selected, saveName, profiles) ->
             activateRepository(selected.toString())
             if (repositoryKey(selected.toString()) !in worldStates) view.receiveScreen.saveNameField.text = saveName
+            if (view.sendScreen.ownerField.text.isBlank() && profiles != null) showPlayerProfiles(profiles, showEmpty = false)
             saveSettings()
             refreshStatus()
         }
@@ -136,7 +137,7 @@ internal class DesktopController(
         if (source != null && (!Files.isDirectory(source) || !Files.isRegularFile(source.resolve("level.dat")))) {
             dialogs.warning(messages.text("transfer.source.required")); return
         }
-        val target = target(view.sendScreen.sendRoute, view.sendScreen.friendSend, view.sendScreen.sendHost, view.sendScreen.sendPort) ?: return
+        val target = tcpTarget(view.sendScreen.sendHost, view.sendScreen.sendPort) ?: return
         val repository = repository() ?: return
         val identity = if (source != null || view.sendScreen.lanNameField.text.isNotBlank())
             selectedPlayer(view.sendScreen.ownerField) ?: return else null
@@ -176,7 +177,7 @@ internal class DesktopController(
                     }
                 }
             }
-            try { operations.send(repository, source, target, ::statusAsync, progress::update, owner, guest) }
+            try { operations.send(repository, source, target, ::statusAsync, progress::update, owner, guest, savesPath) }
             catch (error: WorldPublicationException) { throw error }
             catch (error: IOException) { throw TransferOperationException(transferId, error) }
         }) { result ->
@@ -255,6 +256,17 @@ internal class DesktopController(
             chooserDirectories[DirectoryPurpose.SOURCE.key] ?: view.receiveScreen.savesField.text) ?: return
         saveSettings()
         val sourcePath = runCatching { Path.of(source) }.getOrElse { dialogs.warning(messages.text("transfer.source.invalid")); return }
+        importWorld(sourcePath)
+    }
+
+    fun importMinecraftWorld(index: Int) {
+        val source = displayedMinecraftWorlds.getOrNull(index)
+            ?: run { dialogs.warning(messages.text("minecraft.worldsEmpty")); return }
+        importWorld(source)
+    }
+
+    private fun importWorld(sourcePath: Path) {
+        if (servers.isRunning) { dialogs.warning(messages.text("server.stopFirst")); return }
         if (!Files.isRegularFile(sourcePath.resolve("level.dat"), NOFOLLOW_LINKS)) {
             dialogs.warning(messages.text("transfer.source.required")); return
         }
@@ -263,18 +275,26 @@ internal class DesktopController(
         val saves = view.receiveScreen.savesField.text.trim().takeIf(String::isNotBlank)
             ?: run { dialogs.warning(messages.text("minecraft.saves.required")); return }
         val root = view.homeScreen.libraryRootField.text
+        val existingPaths = knownRepositories.mapNotNull(::pathOrNull)
+        val active = pathOrNull(view.repositoryField.text)?.toAbsolutePath()?.normalize()
         jobs.run(messages.text("library.importing"), {
             val library = DesktopWorldLibrary(Path.of(root))
             library.prepare(Path.of(saves))
-            val repositoryPath = library.create()
-            val repository = WorldRepository(repositoryPath)
+            DesktopPathSelection.directory(DirectoryPurpose.SOURCE, sourcePath, library.directory, Path.of(saves), active)
             MinecraftSaves.requireClosed(sourcePath)
-            repository.publishSingleplayer(sourcePath, owner, guest)
+            val repositoryPath = library.repositoryForSave(sourcePath, existingPaths)
+                ?: active?.takeIf { it.parent == library.directory && WorldRepository(it).current() == null }
+                ?: library.create()
+            val repository = WorldRepository(repositoryPath)
+            MinecraftSaves.publish(repository, sourcePath, Path.of(saves), owner, guest)
             runCatching { library.name(repositoryPath, sourcePath.fileName.toString()) }
                 .onFailure { System.err.println("EnderLink library name: ${it.message}") }
             repositoryPath
         }) { imported ->
             activateRepository(imported.toString())
+            if (sourcePath.toAbsolutePath().normalize().parent == Path.of(saves).toAbsolutePath().normalize()) {
+                view.receiveScreen.saveNameField.text = sourcePath.fileName.toString()
+            }
             view.sendScreen.sourceField.text = ""
             knownRepositories.add(imported.toString())
             saveSettings()
@@ -307,7 +327,7 @@ internal class DesktopController(
 
     fun startReceive() {
         if (servers.isRunning) { dialogs.warning(messages.text("server.stopFirst")); return }
-        val target = target(view.receiveScreen.receiveRoute, view.receiveScreen.friendReceive, null, view.receiveScreen.receivePort) ?: return
+        val target = tcpTarget(null, view.receiveScreen.receivePort) ?: return
         val repository = repository() ?: return
         val saves = minecraftDestination() ?: return
         val libraryRoot = Path.of(view.homeScreen.libraryRootField.text)
@@ -324,8 +344,8 @@ internal class DesktopController(
                 if (cached > 0) statusAsync(messages.text("transfer.cached", cached.toString()))
             }
             if (operations.wasCancelled) throw InterruptedException(messages.text("status.cancelled"))
-            val result = try { operations.receive(repository, target, ::statusAsync, progress::update) { manifest, peerId ->
-                confirmIncomingWorld(target, peerId, manifest)
+            val result = try { operations.receive(repository, target, ::statusAsync, progress::update) { manifest ->
+                confirmIncomingWorld(manifest)
             } }
                 catch (error: WorldConflictException) { throw error }
                 catch (error: TransferRejectedException) { throw error }
@@ -356,9 +376,8 @@ internal class DesktopController(
         }
     }
 
-    private fun confirmIncomingWorld(target: TransferTarget, peerId: String?, manifest: WorldManifest): Boolean {
-        val peer = if (target.route == Route.FRIEND) messages.text("transfer.peerFriend", target.friend, requireNotNull(peerId))
-            else messages.text("transfer.peerTcp")
+    private fun confirmIncomingWorld(manifest: WorldManifest): Boolean {
+        val peer = messages.text("transfer.peerTcp")
         val files = manifest.entries.count { it.type == WorldEntryType.FILE }
         val bytes = manifest.entries.fold(0L) { total, entry -> Math.addExact(total, entry.size) }
         val accepted = AtomicBoolean(false)
@@ -400,39 +419,12 @@ internal class DesktopController(
         }
     }
 
-    private fun target(group: Pair<JRadioButton, JRadioButton>, friend: javax.swing.JComboBox<String>,
-                       host: javax.swing.JTextField?, port: javax.swing.JTextField): TransferTarget? {
-        if (group.first.isSelected) {
-            val name = (friend.selectedItem as? String).orEmpty()
-            if (name.isBlank()) { dialogs.warning(messages.text("transfer.friend.addFirst")); return null }
-            return TransferTarget(Route.FRIEND, friend = name)
-        }
+    private fun tcpTarget(host: javax.swing.JTextField?, port: javax.swing.JTextField): TransferTarget? {
         val number = port.text.trim().toIntOrNull()
         if (number == null || number !in 1..65535) { dialogs.warning(messages.text("transfer.tcpPort.invalid")); return null }
         val address = host?.text?.trim().orEmpty()
         if (host != null && address.isBlank()) { dialogs.warning(messages.text("transfer.recipientAddress.required")); return null }
-        return TransferTarget(Route.LOCAL, host = address, port = number)
-    }
-
-    fun addFriend() {
-        val name = view.friendsScreen.friendName.text.trim(); val id = view.friendsScreen.friendId.text.trim()
-        jobs.run(messages.text("friends.saving"), { IrohProfile.open().use { it.add(name, id) } }) {
-            view.friendsScreen.friendName.text = ""; view.friendsScreen.friendId.text = ""
-            view.status(messages.text("friends.added", name))
-            refreshFriends()
-        }
-    }
-
-    fun saveCoordinator() {
-        val address = view.friendsScreen.coordinatorUrl.text.trim()
-        if (address.isNotEmpty()) try { DiscoveryClient(URI.create(address)) }
-        catch (error: Exception) {
-            dialogs.warning(messages.text("discovery.invalidAddress", error.message))
-            return
-        }
-        operations.coordinatorUrl = address
-        saveSettings()
-        view.status(messages.text("discovery.saved"))
+        return TransferTarget(host = address, port = number)
     }
 
     fun importOwner() {
@@ -450,21 +442,6 @@ internal class DesktopController(
         }
     }
 
-    fun refreshFriends() {
-        jobs.run(messages.text("friends.profileLoading"), { IrohProfile.open().use { it.id to it.friends() } }) { (id, friends) ->
-            view.friendsScreen.ownId.text = id
-            val previousSend = view.sendScreen.friendSend.selectedItem as? String
-            val previousReceive = view.receiveScreen.friendReceive.selectedItem as? String
-            view.sendScreen.friendSend.removeAllItems(); view.receiveScreen.friendReceive.removeAllItems()
-            friends.keys.forEach { view.sendScreen.friendSend.addItem(it); view.receiveScreen.friendReceive.addItem(it) }
-            if (previousSend in friends) view.sendScreen.friendSend.selectedItem = previousSend
-            if (previousReceive in friends) view.receiveScreen.friendReceive.selectedItem = previousReceive
-            view.friendsScreen.friendsList.text = if (friends.isEmpty()) messages.text("friends.empty") else
-                "<html>" + friends.keys.joinToString("<br>") { "<span style='color:#84be60'>◆</span>  $it" } + "</html>"
-            view.status(messages.text("friends.ready", friends.size.toString()))
-        }
-    }
-
     fun refreshStatus() {
         val path = view.repositoryField.text.trim()
         if (repositoryKey(path) != activeRepositoryPath) activateRepository(path)
@@ -475,6 +452,7 @@ internal class DesktopController(
         }
         val libraryPaths = knownRepositories.toList()
         val libraryRoot = view.homeScreen.libraryRootField.text.trim()
+        val savesPath = pathOrNull(view.receiveScreen.savesField.text)
         jobs.run(messages.text("repository.reading"), {
             val repo = WorldRepository(Path.of(path))
             val current = repo.current()
@@ -490,9 +468,10 @@ internal class DesktopController(
                     }
                 }.getOrNull()
             }
-            (Triple(repo, current, player) to library)
-        }) { (overview, library) ->
+            Triple(Triple(repo, current, player), library, savesPath?.let(MinecraftWorlds::list).orEmpty())
+        }) { (overview, library, minecraftWorlds) ->
             val (repo, current, player) = overview
+            showMinecraftWorlds(minecraftWorlds)
             view.homeScreen.statusWorld.text = if (current == null) messages.text("repository.empty") else
                 messages.text("repository.worldVersion", shortId(current.worldId), shortId(current.versionId))
             view.homeScreen.sendCurrentButton.isVisible = current != null
@@ -516,7 +495,30 @@ internal class DesktopController(
                 else -> messages.text("player.fileCount", (player.legacyPlayerFiles + player.modernPlayerFiles).toString())
             }
             view.status(messages.text("repository.updated"))
-            if (view.friendsScreen.ownId.text.isBlank()) refreshFriends()
+        }
+    }
+
+    fun refreshMinecraftWorlds() {
+        if (jobs.isBusy) return
+        val saves = pathOrNull(view.receiveScreen.savesField.text)
+            ?: run { dialogs.warning(messages.text("minecraft.saves.invalid")); return }
+        saveSettings()
+        jobs.run(messages.text("minecraft.worldsReading"), { MinecraftWorlds.list(saves) }) { worlds ->
+            showMinecraftWorlds(worlds)
+            view.status(messages.text("minecraft.worldsReady", worlds.size.toString()))
+        }
+    }
+
+    private fun showMinecraftWorlds(worlds: List<Path>) {
+        val previous = listOf(view.homeScreen.minecraftWorlds, view.sendScreen.minecraftWorlds).map {
+            displayedMinecraftWorlds.getOrNull(it.selectedIndex)
+        }
+        displayedMinecraftWorlds = worlds
+        listOf(view.homeScreen.minecraftWorlds, view.sendScreen.minecraftWorlds).forEachIndexed { index, combo ->
+            combo.removeAllItems()
+            worlds.forEach { combo.addItem(it.fileName.toString()) }
+            val selected = worlds.indexOf(previous[index])
+            if (selected >= 0) combo.selectedIndex = selected
         }
     }
 
@@ -591,7 +593,6 @@ internal class DesktopController(
             saveName = view.receiveScreen.saveNameField.text,
             ownerUuid = ownerUuid,
             lanPlayerName = view.sendScreen.lanNameField.text,
-            coordinatorUrl = operations.coordinatorUrl,
             serverBase = view.serverScreen.serverBaseField.text,
             jar = view.serverScreen.jarField.text,
             parentFingerprint = lastParentFingerprint,
@@ -653,6 +654,52 @@ internal class DesktopController(
         return owner
     }
 
+    fun detectPlayerProfiles(onlyIfEmpty: Boolean = false, after: () -> Unit = {}) {
+        if (jobs.isBusy) return
+        val previous = view.sendScreen.ownerField.text
+        if (onlyIfEmpty && previous.isNotBlank()) { after(); return }
+        val directories = playerProfileDirectories(view.receiveScreen.savesField.text)
+        jobs.run(messages.text("player.searching"), { LauncherProfiles.discover(directories) }) { profiles ->
+            if (view.sendScreen.ownerField.text == previous) showPlayerProfiles(profiles, showEmpty = !onlyIfEmpty)
+            after()
+        }
+    }
+
+    fun importPlayerJson() {
+        if (jobs.isBusy) return
+        val initial = chooserDirectories["playerJson"] ?: pathOrNull(view.receiveScreen.savesField.text)?.parent?.toString().orEmpty()
+        val selected = dialogs.choosePlayerJson(initial) ?: return
+        val path = Path.of(selected)
+        chooserDirectories["playerJson"] = path.parent.toString()
+        val previous = view.sendScreen.ownerField.text
+        jobs.run(messages.text("player.searching"), { LauncherProfiles.read(path) }) { profiles ->
+            if (view.sendScreen.ownerField.text == previous) showPlayerProfiles(LauncherProfileDiscovery(profiles, emptyList()))
+        }
+    }
+
+    private fun playerProfileDirectories(saves: String): List<Path> = listOfNotNull(
+        pathOrNull(saves)?.toAbsolutePath()?.parent,
+        pathOrNull(view.sendScreen.sourceField.text)?.toAbsolutePath()?.parent?.parent,
+        MinecraftSaves.defaultDirectory().parent,
+    ).distinct()
+
+    private fun showPlayerProfiles(discovery: LauncherProfileDiscovery, showEmpty: Boolean = true) {
+        if (discovery.unreadableFiles.isNotEmpty()) {
+            dialogs.warning(messages.text("player.unreadableProfiles", discovery.unreadableFiles.joinToString("\n")))
+        }
+        if (discovery.profiles.isEmpty()) {
+            if (showEmpty) dialogs.warning(messages.text("player.notFound"))
+            return
+        }
+        val current = runCatching { UUID.fromString(view.sendScreen.ownerField.text.trim()) }.getOrNull()
+        val selected = dialogs.chooseLauncherProfile(discovery.profiles, current,
+            requireChoice = discovery.unreadableFiles.isNotEmpty()) ?: return
+        view.sendScreen.ownerField.text = selected.uuid.toString()
+        ownerUuid = selected.uuid.toString()
+        saveSettings()
+        view.statusSuccess(messages.text("player.selected", selected.name, selected.uuid.toString()))
+    }
+
     fun chooseDirectory(target: javax.swing.JTextField) {
         val purpose = when (target) {
             view.repositoryField -> DirectoryPurpose.REPOSITORY
@@ -665,6 +712,8 @@ internal class DesktopController(
             target.text = it
             saveSettings()
             if (target === view.repositoryField) refreshStatus()
+            else if (purpose == DirectoryPurpose.SAVES) detectPlayerProfiles(onlyIfEmpty = true, after = ::refreshMinecraftWorlds)
+            else if (purpose == DirectoryPurpose.SOURCE) detectPlayerProfiles(onlyIfEmpty = true)
         }
     }
 

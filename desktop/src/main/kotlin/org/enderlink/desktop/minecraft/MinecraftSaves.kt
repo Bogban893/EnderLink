@@ -23,6 +23,7 @@ import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import java.util.Properties
 import java.util.UUID
 
@@ -67,30 +68,99 @@ object MinecraftSaves {
             throw IOException(messages.text("minecraft.repositoryOverlap"))
         }
         if (Files.isSymbolicLink(saves)) throw IOException(messages.text("minecraft.savesSymlink"))
-        val metadata = saves.resolve(".enderlink-sync")
-        if (!Files.exists(metadata, NOFOLLOW_LINKS)) return emptyList()
-        if (!Files.isDirectory(metadata, NOFOLLOW_LINKS)) throw IOException(messages.text("minecraft.metadataSymlink"))
-        return Files.list(metadata).use { paths ->
-            paths.filter { it.fileName.toString().endsWith(".properties") }.map { marker ->
-                if (!Files.isRegularFile(marker, NOFOLLOW_LINKS)) throw IOException(messages.text("minecraft.invalidMarkerPath", marker))
-                val properties = Properties().apply { Files.newInputStream(marker).use(::load) }
-                if (properties.getProperty("worldId") != current.worldId) return@map null
-                val installed = readMarker(repository, marker)
-                val name = marker.fileName.toString().removeSuffix(".properties")
-                validateName(name)
-                val target = saves.resolve(name)
-                val lockPath = target.resolve("session.lock")
-                val state = when {
-                    !Files.isDirectory(target, NOFOLLOW_LINKS) || Files.isSymbolicLink(target) -> ManagedSaveState.CHANGED
-                    !Files.isRegularFile(lockPath, NOFOLLOW_LINKS) -> ManagedSaveState.CHANGED
-                    else -> FileChannel.open(lockPath, READ, WRITE).use { channel ->
-                        val lock = trySaveLock(channel)
-                        if (lock == null) ManagedSaveState.OPEN
-                        else lock.use { if (matches(target, installed)) ManagedSaveState.UNCHANGED else ManagedSaveState.CHANGED }
+        return markerFiles(repository, saves, current.worldId).map { marker ->
+            if (!Files.isRegularFile(marker, NOFOLLOW_LINKS)) throw IOException(messages.text("minecraft.invalidMarkerPath", marker))
+            val properties = Properties().apply { Files.newInputStream(marker).use(::load) }
+            if (properties.getProperty("worldId") != current.worldId) return@map null
+            val installed = readMarker(repository, marker)
+            val name = marker.fileName.toString().removeSuffix(".properties")
+            validateName(name)
+            val target = saves.resolve(name)
+            val lockPath = target.resolve("session.lock")
+            val state = when {
+                !Files.isDirectory(target, NOFOLLOW_LINKS) || Files.isSymbolicLink(target) -> ManagedSaveState.CHANGED
+                !Files.exists(lockPath, NOFOLLOW_LINKS) -> if (matches(target, installed)) ManagedSaveState.UNCHANGED else ManagedSaveState.CHANGED
+                !Files.isRegularFile(lockPath, NOFOLLOW_LINKS) -> ManagedSaveState.CHANGED
+                else -> FileChannel.open(lockPath, READ, WRITE).use { channel ->
+                    val lock = trySaveLock(channel)
+                    if (lock == null) ManagedSaveState.OPEN
+                    else lock.use { if (matches(target, installed)) ManagedSaveState.UNCHANGED else ManagedSaveState.CHANGED }
+                }
+            }
+            ManagedMinecraftSave(target, state)
+        }.filterNotNull()
+    }
+
+    /** Looks up a tracked copy before choosing a library entry for publication. */
+    fun tracks(repository: WorldRepository, savesDirectory: Path, folderName: String): Boolean {
+        validateName(folderName)
+        val current = repository.current() ?: return false
+        val saves = savesDirectory.toAbsolutePath().normalize()
+        val own = metadataDirectory(repository, saves).resolve("$folderName.properties")
+        if (Files.exists(own, NOFOLLOW_LINKS)) {
+            if (legacyWorldId(own) != current.worldId) throw IOException(messages.text("minecraft.invalidMarkerPath", own))
+            return true
+        }
+        return legacyWorldId(saves.resolve(".enderlink-sync/$folderName.properties")) == current.worldId
+    }
+
+    /**
+     * Publishes a closed save and records its original bytes as the new local baseline.
+     * Player profiles are prepared only in the repository's private copy. Later source
+     * edits still prevent replacement, even if sending fails after publication.
+     */
+    fun publish(
+        repository: WorldRepository, source: Path, savesDirectory: Path? = null,
+        owner: UUID? = null, guest: UUID? = null,
+    ): WorldManifest {
+        val origin = source.toAbsolutePath().normalize()
+        val saves = savesDirectory?.toAbsolutePath()?.normalize()
+        fun publishVersion(): WorldManifest = if (owner == null) repository.publish(origin)
+            else repository.publishSingleplayer(origin, owner, guest)
+        if (saves == null || origin.parent != saves) {
+            requireClosed(origin)
+            return publishVersion()
+        }
+        val name = origin.fileName.toString()
+        validateName(name)
+        val repositoryRoot = repository.workingDirectory.parent
+        if (saves.startsWith(repositoryRoot) || repositoryRoot.startsWith(saves)) {
+            throw IOException(messages.text("minecraft.repositoryOverlap"))
+        }
+        if (Files.isSymbolicLink(origin) || Files.isSymbolicLink(saves)) throw IOException(messages.text("minecraft.worldSymlink"))
+        val metadata = metadataDirectory(repository, saves, create = true)
+        val transactions = transactionDirectory(saves)
+        return FileChannel.open(transactions.resolve("sync.lock"), CREATE, WRITE).use { channel ->
+            val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
+                ?: throw IOException(messages.text("minecraft.syncBusy"))
+            lock.use {
+                val marker = metadata.resolve("$name.properties")
+                recover(repository, origin, transactions.resolve("$name.stage"), transactions.resolve("$name.backup"),
+                    marker, transactions.resolve("$name.pending"))
+                fun publishClosed(): WorldManifest {
+                    val before = WorldScanner.scan(origin, repository.current()?.worldId ?: WorldManifest.newWorldId())
+                    val manifest = publishVersion()
+                    val after = WorldScanner.scan(origin, before.worldId, formatVersion = before.formatVersion)
+                    if (before.entries.filterNot(::isSessionLock) != after.entries.filterNot(::isSessionLock)) {
+                        throw IOException(messages.text("minecraft.changedDuringPublication"))
+                    }
+                    val hash = WorldManifest.create(manifest.worldId, null,
+                        after.entries.filterNot(::isSessionLock), after.formatVersion).treeHash
+                    writeMarker(marker, InstalledMarker(manifest, hash, owner, guest))
+                    retireLegacyMarker(transactions.resolve("$name.properties"), manifest.worldId)
+                    return manifest
+                }
+                val session = origin.resolve("session.lock")
+                if (!Files.exists(session, NOFOLLOW_LINKS)) publishClosed()
+                else {
+                    if (!Files.isRegularFile(session, NOFOLLOW_LINKS)) throw IOException(messages.text("minecraft.lockSymlink"))
+                    FileChannel.open(session, READ, WRITE).use { sourceChannel ->
+                        val sourceLock = trySaveLock(sourceChannel)
+                            ?: throw IOException(messages.text("minecraft.openBeforeReceive"))
+                        sourceLock.use { publishClosed() }
                     }
                 }
-                ManagedMinecraftSave(target, state)
-            }.filter { it != null }.map { requireNotNull(it) }.toList()
+            }
         }
     }
 
@@ -133,18 +203,18 @@ object MinecraftSaves {
         }
         if (Files.isSymbolicLink(saves)) throw IOException(messages.text("minecraft.savesSymlink"))
         Files.createDirectories(saves)
-        val metadata = saves.resolve(".enderlink-sync")
-        if (Files.isSymbolicLink(metadata)) throw IOException(messages.text("minecraft.metadataSymlink"))
-        Files.createDirectories(metadata)
+        val metadata = metadataDirectory(repository, saves, create = true)
+        val transactions = transactionDirectory(saves)
         val target = saves.resolve(folderName)
-        val stage = metadata.resolve("$folderName.stage")
-        val backup = metadata.resolve("$folderName.backup")
+        val stage = transactions.resolve("$folderName.stage")
+        val backup = transactions.resolve("$folderName.backup")
         val marker = metadata.resolve("$folderName.properties")
-        val pending = metadata.resolve("$folderName.pending")
-        FileChannel.open(metadata.resolve("sync.lock"), CREATE, WRITE).use { channel ->
+        val pending = transactions.resolve("$folderName.pending")
+        FileChannel.open(transactions.resolve("sync.lock"), CREATE, WRITE).use { channel ->
             val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
                 ?: throw IOException(messages.text("minecraft.syncBusy"))
             lock.use {
+                migrateLegacyMarker(transactions.resolve("$folderName.properties"), marker, incoming.worldId)
                 recover(repository, target, stage, backup, marker, pending)
                 if (Files.exists(target, NOFOLLOW_LINKS) && !Files.isDirectory(target, NOFOLLOW_LINKS)) {
                     throw IOException(messages.text("minecraft.targetOccupied", target))
@@ -157,6 +227,7 @@ object MinecraftSaves {
                 val reused = newEntries.count { oldEntries[it.path] == it }
                 if (previous?.manifest?.versionId == incoming.versionId && previous.owner == owner && previous.guest == guest) {
                     writeMarker(marker, previous)
+                    retireLegacyMarker(transactions.resolve("$folderName.properties"), incoming.worldId)
                     return MinecraftInstallResult(target, incoming.versionId, 0, reused)
                 }
                 if (Files.exists(stage, NOFOLLOW_LINKS)) deleteTree(stage)
@@ -198,6 +269,7 @@ object MinecraftSaves {
                             }
                         } else move(stage, target)
                         writeMarker(marker, installed)
+                        retireLegacyMarker(transactions.resolve("$folderName.properties"), incoming.worldId)
                         Files.deleteIfExists(pending)
                     } finally { if (stageLock.isValid) stageLock.release() }
                 }
@@ -205,6 +277,61 @@ object MinecraftSaves {
                 return MinecraftInstallResult(target, incoming.versionId, replaced, reused)
             }
         }
+    }
+
+    private fun transactionDirectory(saves: Path): Path = saves.resolve(".enderlink-sync").also {
+        if (Files.exists(it, NOFOLLOW_LINKS) && !Files.isDirectory(it, NOFOLLOW_LINKS)) {
+            throw IOException(messages.text("minecraft.metadataSymlink"))
+        }
+        Files.createDirectories(it)
+    }
+
+    /** Local install records belong to this repository, never to the transferred world. */
+    private fun metadataDirectory(repository: WorldRepository, saves: Path, create: Boolean = false): Path {
+        val key = MessageDigest.getInstance("SHA-256").digest(saves.toString().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val root = repository.workingDirectory.parent.resolve(".enderlink/minecraft-saves")
+        val directory = root.resolve(key)
+        for (path in listOf(root, directory)) {
+            if (Files.exists(path, NOFOLLOW_LINKS) && !Files.isDirectory(path, NOFOLLOW_LINKS)) {
+                throw IOException(messages.text("minecraft.invalidMarkerPath", path))
+            }
+            if (create) Files.createDirectories(path)
+        }
+        return directory
+    }
+
+    private fun markerFiles(repository: WorldRepository, saves: Path, worldId: String): List<Path> {
+        val own = metadataDirectory(repository, saves)
+        val legacy = saves.resolve(".enderlink-sync")
+        return listOf(own, legacy).flatMap { directory ->
+            if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) emptyList()
+            else Files.list(directory).use { paths ->
+                paths.filter { it.fileName.toString().endsWith(".properties") }.toList().filter { marker ->
+                    directory == own || legacyWorldId(marker) == worldId
+                }
+            }
+        }.distinctBy { it.fileName.toString() }
+    }
+
+    private fun legacyWorldId(marker: Path): String? {
+        if (!Files.isRegularFile(marker, NOFOLLOW_LINKS)) return null
+        return try { Properties().apply { Files.newInputStream(marker).use(::load) }.getProperty("worldId") }
+        catch (_: IOException) { null }
+        catch (_: IllegalArgumentException) { null }
+    }
+
+    private fun migrateLegacyMarker(legacy: Path, marker: Path, worldId: String) {
+        if (Files.exists(marker, NOFOLLOW_LINKS) || legacyWorldId(legacy) != worldId) return
+        val temp = Files.createTempFile(marker.parent, ".enderlink-marker-", ".tmp")
+        try {
+            Files.copy(legacy, temp, java.nio.file.StandardCopyOption.REPLACE_EXISTING, NOFOLLOW_LINKS)
+            move(temp, marker)
+        } finally { Files.deleteIfExists(temp) }
+    }
+
+    private fun retireLegacyMarker(legacy: Path, worldId: String) {
+        if (legacyWorldId(legacy) == worldId) Files.delete(legacy)
     }
 
     private fun trySaveLock(channel: FileChannel): FileLock? = try {
@@ -221,7 +348,6 @@ object MinecraftSaves {
         parentFingerprint: ParentFingerprint?,
     ): InstalledMarker? {
         if (!Files.exists(target, NOFOLLOW_LINKS)) {
-            if (Files.exists(marker, NOFOLLOW_LINKS)) throw IOException(messages.text("minecraft.targetMissing", target))
             return null
         }
         if (Files.isSymbolicLink(target)) throw IOException(messages.text("minecraft.worldSymlink"))

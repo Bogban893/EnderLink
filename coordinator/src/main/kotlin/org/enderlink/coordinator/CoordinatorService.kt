@@ -7,8 +7,13 @@ import org.enderlink.network.discovery.DiscoveryRecord
 import org.enderlink.network.discovery.DiscoveryRequest
 import org.enderlink.network.discovery.DiscoveryResult
 import org.enderlink.network.discovery.Presence
+import org.enderlink.network.groups.GroupProtocol
+import org.enderlink.network.groups.GroupRequest
+import org.enderlink.network.groups.GroupResult
+import org.enderlink.network.groups.GroupView
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.nio.file.Path
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -18,6 +23,7 @@ import java.util.concurrent.Executors
 class CoordinatorService private constructor(
     private val server: HttpServer,
     private val now: () -> Long,
+    private val groups: GroupDirectory?,
 ) : AutoCloseable {
     private val random = SecureRandom()
     private val challenges = ConcurrentHashMap<String, Long>()
@@ -64,6 +70,30 @@ class CoordinatorService private constructor(
             }
             reply(exchange, 200, DiscoveryProtocol.encodeResult(result))
         } }
+        if (groups != null) server.createContext("/groups") { exchange -> handle(exchange) {
+            requireMethod(exchange, "POST")
+            val body = exchange.requestBody.use { it.readNBytes(GroupProtocol.MAX_REQUEST + 69) }
+            val request = GroupProtocol.verifySigned(body)
+            consumeChallenge(request.nonce)
+            try {
+                when (request.operation) {
+                    GroupRequest.Operation.LIST -> Unit
+                    GroupRequest.Operation.CREATE -> groups.create(request.signerId, request.name)
+                    GroupRequest.Operation.INVITE -> groups.invite(request.signerId, request.groupId, request.targetId)
+                    GroupRequest.Operation.ACCEPT -> groups.accept(request.signerId, request.groupId)
+                    GroupRequest.Operation.LEAVE -> groups.leave(request.signerId, request.groupId)
+                    GroupRequest.Operation.REVOKE -> groups.revoke(request.signerId, request.groupId, request.targetId)
+                    GroupRequest.Operation.DELETE -> groups.delete(request.signerId, request.groupId)
+                }
+                val views = groups.groupsFor(request.signerId).map { group ->
+                    val accepted = request.signerId in group.members
+                    GroupView(group.id, group.name, group.ownerId, accepted,
+                        if (accepted) group.members else emptySet(),
+                        if (request.signerId == group.ownerId) group.invited else emptySet())
+                }
+                reply(exchange, 200, GroupProtocol.encodeResult(GroupResult(views, groups.allowedPeers(request.signerId))))
+            } catch (e: IOException) { throw ServiceError(400, e.message ?: "Ошибка группы") }
+        } }
     }
 
     fun start() = server.start()
@@ -73,15 +103,19 @@ class CoordinatorService private constructor(
         val (payload, signature) = DiscoveryProtocol.decodeSigned(body)
         val request = DiscoveryProtocol.verify(payload, signature)
         if (request.operation != operation) throw ServiceError(400, "Неверная операция")
-        val token = Base64.getEncoder().encodeToString(request.nonce)
+        consumeChallenge(request.nonce)
+        return request
+    }
+
+    private fun consumeChallenge(nonce: ByteArray) {
+        val token = Base64.getEncoder().encodeToString(nonce)
         val expires = challenges.remove(token) ?: throw ServiceError(401, "Неизвестный проверочный код")
         if (expires < now()) throw ServiceError(401, "Проверочный код истёк")
-        return request
     }
 
     private fun handle(exchange: HttpExchange, action: () -> Unit) {
         try {
-            if (exchange.requestURI.rawQuery != null || exchange.requestURI.path !in setOf("/challenge", "/register", "/lookup"))
+            if (exchange.requestURI.rawQuery != null || exchange.requestURI.path !in setOf("/challenge", "/register", "/lookup", "/groups"))
                 throw ServiceError(404, "Не найдено")
             action()
         } catch (error: ServiceError) { reply(exchange, error.status, error.message.toByteArray(Charsets.UTF_8)) }
@@ -103,13 +137,18 @@ class CoordinatorService private constructor(
     override fun close() {
         server.stop(0)
         workers.shutdownNow()
+        groups?.close()
     }
 
     companion object {
-        fun open(host: String = "127.0.0.1", port: Int = 0, now: () -> Long = System::currentTimeMillis): CoordinatorService {
+        fun open(host: String = "127.0.0.1", port: Int = 0, now: () -> Long = System::currentTimeMillis,
+                 groupsPath: Path? = null): CoordinatorService {
             require(port in 0..65535)
-            val server = HttpServer.create(InetSocketAddress(host, port), 32)
-            return CoordinatorService(server, now)
+            val groups = groupsPath?.let(::GroupDirectory)
+            try {
+                val server = HttpServer.create(InetSocketAddress(host, port), 32)
+                return CoordinatorService(server, now, groups)
+            } catch (e: Exception) { groups?.close(); throw e }
         }
     }
 }

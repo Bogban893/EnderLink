@@ -1,6 +1,7 @@
 package org.enderlink.desktop.settings
 
 import org.enderlink.world.WorldRepository
+import org.enderlink.desktop.minecraft.MinecraftSaves
 import org.junit.jupiter.api.io.TempDir
 import java.io.IOException
 import java.nio.file.Files
@@ -12,6 +13,27 @@ import kotlin.test.assertTrue
 
 class DesktopWorldLibraryTest {
     @TempDir lateinit var root: Path
+
+    @Test
+    fun `each Minecraft world reuses its own library repository after publication`() {
+        assertEquals(Path.of(System.getProperty("user.home"), ".enderlink/worlds"), DesktopWorldLibrary.defaultDirectory())
+        val saves = Files.createDirectory(root.resolve("saves"))
+        val first = Files.createDirectory(saves.resolve("First World"))
+        val second = Files.createDirectory(saves.resolve("Second World"))
+        Files.writeString(first.resolve("level.dat"), "first")
+        Files.writeString(second.resolve("level.dat"), "second")
+        val library = DesktopWorldLibrary(root.resolve("library"))
+        library.prepare(saves)
+        assertEquals(null, library.repositoryForSave(first))
+        val firstRepository = library.create()
+        val secondRepository = library.create()
+        MinecraftSaves.publish(WorldRepository(firstRepository), first, saves)
+        MinecraftSaves.publish(WorldRepository(secondRepository), second, saves)
+        assertEquals(firstRepository, library.repositoryForSave(first))
+        assertEquals(secondRepository, library.repositoryForSave(second))
+        assertEquals(2, library.repositories().size)
+        assertEquals("first", Files.readString(first.resolve("level.dat")))
+    }
 
     @Test
     fun `new worlds get separate persistent repositories and names`() {

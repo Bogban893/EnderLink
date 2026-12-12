@@ -2,11 +2,13 @@ package org.enderlink.desktop.ui.dialogs
 
 import com.formdev.flatlaf.util.SystemFileChooser
 import org.enderlink.desktop.i18n.messages
+import org.enderlink.minecraft.LauncherPlayerProfile
 import org.junit.jupiter.api.io.TempDir
 import java.awt.Component
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.UUID
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 import kotlin.test.Test
@@ -68,6 +70,41 @@ class DesktopDialogsTest {
         assertEquals(folder.toFile(), chooser.openedDirectory)
         dialogs.chooseJar(folder.resolve("server.jar").toString())
         assertEquals(folder.toFile(), chooser.openedDirectory)
+    }
+
+    @Test
+    fun `JSON file selection uses the profile filter and preserves cancellation`() = onEdt {
+        val file = Files.createFile(root.resolve("TlauncherProfiles.json"))
+        val chooser = TestChooser(SystemFileChooser.APPROVE_OPTION, file.toFile())
+        val dialogs = DesktopDialogs(JPanel()) { chooser }
+        assertEquals(file.toString(), dialogs.choosePlayerJson(root.toString()))
+        assertEquals(root.toFile(), chooser.openedDirectory)
+        assertEquals(SystemFileChooser.FILES_ONLY, chooser.fileSelectionMode)
+        assertFalse(chooser.isMultiSelectionEnabled)
+        val filter = assertIs<SystemFileChooser.FileNameExtensionFilter>(chooser.fileFilter)
+        assertContentEquals(arrayOf("json"), filter.extensions)
+        assertNull(DesktopDialogs(JPanel()) { TestChooser(SystemFileChooser.CANCEL_OPTION) }.choosePlayerJson(""))
+    }
+
+    @Test
+    fun `one profile is automatic but several always ask even when the current UUID matches`() = onEdt {
+        val first = LauncherPlayerProfile("Alex", UUID.randomUUID(), root.resolve("TlauncherProfiles.json"))
+        val second = LauncherPlayerProfile("Steve", UUID.randomUUID(), root.resolve("launcher_accounts.json"))
+        var asked = 0
+        val dialogs = DesktopDialogs(JPanel(), selectLauncherPlayer = { profiles, current ->
+            asked++
+            assertEquals(listOf(first, second), profiles)
+            assertEquals(first.uuid, current)
+            second
+        })
+        assertNull(dialogs.chooseLauncherProfile(emptyList(), null))
+        assertEquals(first, dialogs.chooseLauncherProfile(listOf(first), null))
+        assertEquals(0, asked)
+        assertEquals(second, dialogs.chooseLauncherProfile(listOf(first, second), first.uuid))
+        assertEquals(1, asked)
+        val cancel = DesktopDialogs(JPanel(), selectLauncherPlayer = { _, _ -> null })
+        assertNull(cancel.chooseLauncherProfile(listOf(first, second), first.uuid))
+        assertNull(cancel.chooseLauncherProfile(listOf(first), first.uuid, requireChoice = true))
     }
 
     private class TestChooser(private val result: Int, private val selection: File? = null) : SystemFileChooser() {

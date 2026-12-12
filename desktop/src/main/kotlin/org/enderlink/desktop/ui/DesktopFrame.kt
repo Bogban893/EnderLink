@@ -27,12 +27,13 @@ import org.enderlink.desktop.ui.components.horizontal
 import org.enderlink.desktop.ui.components.label
 import org.enderlink.desktop.ui.components.scroll
 import org.enderlink.desktop.ui.components.stack
-import org.enderlink.desktop.ui.screens.FriendsScreen
 import org.enderlink.desktop.ui.screens.HomeScreen
 import org.enderlink.desktop.ui.screens.ReceiveScreen
 import org.enderlink.desktop.ui.screens.SendScreen
 import org.enderlink.desktop.ui.screens.ServerScreen
 import org.enderlink.desktop.presentation.DesktopController
+import org.enderlink.desktop.presentation.NetworkController
+import org.enderlink.desktop.ui.screens.NetworkScreen
 
 internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${DesktopBuild.label}") {
     private val cards = JPanel(CardLayout()).apply { isOpaque = false }
@@ -44,19 +45,26 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
     val homeScreen = HomeScreen(::showPage, { controller.refreshStatus() },
         { controller.openWorldFolder() }, { controller.importOwner() }, { controller.sendCurrent() },
         { controller.selectLibraryWorld(it) }, { controller.newWorld() }, { controller.importWorld() },
-        { controller.chooseLibraryRoot() })
+        { controller.chooseLibraryRoot() }, { controller.detectPlayerProfiles() }, { controller.importPlayerJson() },
+        { controller.refreshMinecraftWorlds() }, { controller.importMinecraftWorld(it) })
     val sendScreen = SendScreen({ controller.chooseDirectory(it) },
-        { controller.startSend() }, { controller.cancelOperation() }, { controller.selectInstalledForSend() })
+        { controller.startSend() }, { controller.cancelOperation() }, { controller.selectInstalledForSend() },
+        { controller.detectPlayerProfiles() }, { controller.importPlayerJson() },
+        { controller.refreshMinecraftWorlds() }, { controller.importMinecraftWorld(it) })
     val receiveScreen = ReceiveScreen({ controller.chooseDirectory(it) },
-        { controller.startReceive() }, { controller.cancelOperation() }, { controller.installMinecraft() })
+        { controller.startReceive() }, { controller.cancelOperation() }, { controller.installMinecraft() },
+        { controller.detectPlayerProfiles() }, { controller.importPlayerJson() })
     val serverScreen = ServerScreen({ controller.chooseDirectory(it) }, { controller.chooseFile(it) },
         { controller.servers.startServer() }, { controller.servers.stopServer() })
-    val friendsScreen = FriendsScreen({ controller.addFriend() }, { controller.refreshFriends() },
-        { controller.saveCoordinator() }, ::status)
+    val networkScreen: NetworkScreen = NetworkScreen({ networkController.selectServer() }, { networkController.resetServer() },
+        { networkController.save() }, { networkController.save(connect = true) }, { networkController.disconnect() },
+        { networkController.probe() },
+        { networkController.importConfig() }, { networkController.chooseFile(it) })
     private val actionButtons = homeScreen.actionButtons + sendScreen.actionButtons +
-        receiveScreen.actionButtons + serverScreen.actionButtons + friendsScreen.actionButtons
+        receiveScreen.actionButtons + serverScreen.actionButtons
     private val cancelButtons = sendScreen.cancelButtons + receiveScreen.cancelButtons
     private val controller = DesktopController(this)
+    private val networkController: NetworkController = NetworkController(networkScreen, this)
     private val serverTimer = Timer(1000) { controller.servers.watchServer() }
 
     init {
@@ -78,9 +86,11 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         serverScreen.stopButton.isEnabled = false
         serverTimer.start()
         controller.start()
+        networkController.start()
     }
 
     override fun dispose() {
+        networkController.close()
         serverTimer.stop()
         super.dispose()
     }
@@ -102,6 +112,8 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         actionButtons.forEach { it.isEnabled = !busy }
         repositoryField.isEnabled = !busy
         homeScreen.libraryWorlds.isEnabled = !busy
+        homeScreen.minecraftWorlds.isEnabled = !busy
+        sendScreen.minecraftWorlds.isEnabled = !busy
         receiveScreen.savesField.isEnabled = !busy
         receiveScreen.saveNameField.isEnabled = !busy
         setCanCancel(busy && cancellable)
@@ -122,7 +134,7 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         top.add(gap(48))
         for ((id, title) in listOf(
             "home" to messages.text("nav.home"), "send" to messages.text("nav.send"), "receive" to messages.text("nav.receive"),
-            "server" to messages.text("nav.server"), "friends" to messages.text("nav.friends"),
+            "network" to messages.text("nav.network"), "server" to messages.text("nav.server"),
         )) {
             val button = JButton(title).apply {
                 font = font(14, true); foreground = C.muted; background = C.sidebar
@@ -161,7 +173,7 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
         cards.add(scroll(sendScreen.panel), "send")
         cards.add(scroll(receiveScreen.panel), "receive")
         cards.add(scroll(serverScreen.panel), "server")
-        cards.add(scroll(friendsScreen.panel), "friends")
+        cards.add(scroll(networkScreen.panel), "network")
         add(cards, BorderLayout.CENTER)
         repositoryField.addFocusListener(object : FocusAdapter() {
             override fun focusLost(e: FocusEvent) { controller.saveSettings(); controller.refreshStatus() }

@@ -1,7 +1,7 @@
 package org.enderlink.network.discovery
 
 import computer.iroh.EndpointId
-import computer.iroh.Signature
+import org.enderlink.network.iroh.SignedProof
 import org.enderlink.network.iroh.validateRelay
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -83,32 +83,13 @@ object DiscoveryProtocol {
 
     fun verify(payload: ByteArray, signature: ByteArray): DiscoveryRequest {
         val request = decode(payload)
-        if (signature.size != 64) throw IOException("Неверная длина подписи")
-        try {
-            EndpointId.fromString(request.signerId).use { id ->
-                Signature.fromBytes(signature).use { id.verify(payload, it) }
-            }
-        } catch (error: Exception) { throw IOException("Подпись ID не подтверждена", error) }
+        SignedProof.verify(request.signerId, payload, signature)
         return request
     }
 
-    fun signed(payload: ByteArray, signature: ByteArray): ByteArray {
-        require(payload.size <= MAX_BODY && signature.size == 64)
-        return ByteArrayOutputStream().also { bytes -> DataOutputStream(bytes).use { out ->
-            out.writeInt(payload.size)
-            out.write(payload)
-            out.write(signature)
-        } }.toByteArray()
-    }
+    fun signed(payload: ByteArray, signature: ByteArray): ByteArray = SignedProof.encode(payload, signature, MAX_BODY)
 
-    fun decodeSigned(bytes: ByteArray): Pair<ByteArray, ByteArray> = DataInputStream(ByteArrayInputStream(bytes)).use { input ->
-        if (bytes.size > MAX_BODY + 68) throw IOException("Слишком большой подписанный запрос")
-        val length = input.readInt()
-        if (length !in 1..MAX_BODY || bytes.size != length + 68) throw IOException("Некорректная длина запроса")
-        val payload = ByteArray(length).also(input::readFully)
-        val signature = ByteArray(64).also(input::readFully)
-        payload to signature
-    }
+    fun decodeSigned(bytes: ByteArray): Pair<ByteArray, ByteArray> = SignedProof.decode(bytes, MAX_BODY)
 
     fun encodeResult(result: DiscoveryResult): ByteArray = ByteArrayOutputStream().also { bytes ->
         DataOutputStream(bytes).use { out ->
