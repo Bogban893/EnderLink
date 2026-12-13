@@ -124,7 +124,7 @@ func TestHeadscaleCompatibility(t *testing.T) {
 		return nil
 	}
 	process := start()
-	users := [3]string{"el-" + strings.Repeat("a", 52), "el-" + strings.Repeat("b", 52), "el-" + strings.Repeat("c", 52)}
+	users := [3]string{"el-" + strings.Repeat("a", 64), "el-" + strings.Repeat("b", 64), "el-" + strings.Repeat("c", 64)}
 	enroll := func(name string) string {
 		t.Helper()
 		var missing []json.RawMessage
@@ -191,7 +191,7 @@ func TestHeadscaleCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var identified []map[string]string
+	var identified []map[string]any
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		query, cancel := context.WithTimeout(context.Background(), time.Second)

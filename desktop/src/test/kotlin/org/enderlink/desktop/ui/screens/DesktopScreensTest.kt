@@ -129,16 +129,29 @@ class DesktopScreensTest {
     }
 
     @Test
-    fun `TCP inputs are available immediately without an internet route selector`() = onEdt {
+    fun `transfer modes stay explicit when network readiness changes`() = onEdt {
         val send = SendScreen({}, {}, {})
         val receive = ReceiveScreen({}, {}, {}, {})
+        assertTrue(send.directTcp.isSelected)
+        assertTrue(receive.directTcp.isSelected)
         assertTrue(send.sendHost.isEnabled)
         assertTrue(send.sendPort.isEnabled)
         assertTrue(receive.receivePort.isEnabled)
         assertEquals("25570", send.sendPort.text)
         assertEquals(send.sendPort.text, receive.receivePort.text)
-        assertTrue(send.panel.descendants().none { it is JRadioButton })
-        assertTrue(receive.panel.descendants().none { it is JRadioButton })
+        assertEquals(2, send.panel.descendants().filterIsInstance<JRadioButton>().count())
+        assertEquals(2, receive.panel.descendants().filterIsInstance<JRadioButton>().count())
+        send.showNetworkReady(true)
+        receive.showNetworkReady(true)
+        assertTrue(send.virtualNetwork.isSelected)
+        assertTrue(receive.virtualNetwork.isSelected)
+        receive.directTcp.doClick()
+        send.showNetworkReady(false)
+        receive.showNetworkReady(false)
+        send.showNetworkReady(true)
+        receive.showNetworkReady(true)
+        assertTrue(send.virtualNetwork.isSelected)
+        assertTrue(receive.directTcp.isSelected)
     }
 
     private fun Container.click(text: String) {

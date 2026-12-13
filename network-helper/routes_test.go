@@ -32,7 +32,7 @@ func TestPeerRoutesReportsOnlyActiveObservedPaths(t *testing.T) {
 }
 
 func TestPeerIdentitiesUseAccountAndIncludeInactiveDevices(t *testing.T) {
-	id := strings.Repeat("a", 52)
+	id := strings.Repeat("a", 64)
 	peers := make(map[key.NodePublic]*ipnstate.PeerStatus)
 	add := func(ip string, user tailcfg.UserID, online bool) {
 		peers[key.NewNode().Public()] = &ipnstate.PeerStatus{UserID: user,
@@ -51,5 +51,21 @@ func TestPeerIdentitiesUseAccountAndIncludeInactiveDevices(t *testing.T) {
 	if len(got) != 2 || got[0]["id"] != id || got[0]["ipv4"] != "100.120.0.2" || got[0]["online"] != true ||
 		got[1]["id"] != id || got[1]["ipv4"] != "100.120.0.3" || got[1]["online"] != false {
 		t.Fatalf("unexpected peer identities: %+v", got)
+	}
+}
+
+func TestValidEnderLinkIDRequiresCanonicalHex(t *testing.T) {
+	for _, test := range []struct {
+		id   string
+		want bool
+	}{
+		{strings.Repeat("a", 64), true},
+		{strings.Repeat("a", 52), false},
+		{strings.Repeat("g", 64), false},
+		{strings.Repeat("A", 64), false},
+	} {
+		if got := validEnderLinkID(test.id); got != test.want {
+			t.Errorf("validEnderLinkID(%q) = %t, want %t", test.id, got, test.want)
+		}
 	}
 }

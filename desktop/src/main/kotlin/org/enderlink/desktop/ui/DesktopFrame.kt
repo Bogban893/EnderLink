@@ -68,7 +68,9 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
     private val controller = DesktopController(this)
     private val networkController: NetworkController = NetworkController(networkScreen, this, { snapshot ->
         sendScreen.showPeers(if (snapshot.state == "READY") snapshot.peerIdentities.orEmpty() else emptyList())
-        receiveScreen.showNetworkReady(snapshot.state == "READY" && snapshot.settings.coordinatorUrl.isNotBlank())
+        val ready = snapshot.state == "READY" && snapshot.settings.coordinatorUrl.isNotBlank()
+        sendScreen.showNetworkReady(ready)
+        receiveScreen.showNetworkReady(ready)
     })
     private val serverTimer = Timer(1000) { controller.servers.watchServer() }
 

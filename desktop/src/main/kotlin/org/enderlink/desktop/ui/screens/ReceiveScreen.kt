@@ -14,9 +14,10 @@ import org.enderlink.desktop.ui.components.playerProfileActions
 import org.enderlink.desktop.ui.components.connectionPanel
 import org.enderlink.desktop.ui.components.transferProgress
 import javax.swing.BoxLayout
+import javax.swing.ButtonGroup
 import javax.swing.JButton
-import javax.swing.JCheckBox
 import javax.swing.JPanel
+import javax.swing.JRadioButton
 import javax.swing.JTextField
 
 internal class ReceiveScreen(
@@ -28,8 +29,12 @@ internal class ReceiveScreen(
     onImportPlayerJson: () -> Unit = {},
 ) {
     val receivePort = field("25570")
-    val virtualNetwork = JCheckBox(messages.text("receive.virtualNetwork")).apply { isOpaque = false; foreground = C.text }
+    val virtualNetwork = JRadioButton(messages.text("receive.virtualNetwork")).apply { isOpaque = false; foreground = C.text }
+    val directTcp = JRadioButton(messages.text("transfer.directTcp")).apply { isOpaque = false; foreground = C.text }
+    private val modeHint = label(" ", 12, C.muted)
     private var networkReady = false
+    private var modeManuallyChosen = false
+    private var preferredNetworkApplied = false
     val savesField = field()
     val saveNameField = field()
     val ownerField = field()
@@ -47,7 +52,9 @@ internal class ReceiveScreen(
             add(label(messages.text("receive.conflictHint"), 12, C.muted))
         }
         add(info); add(gap(20))
-        add(connectionPanel(null, receivePort)); add(gap(8)); add(virtualNetwork); add(gap(20))
+        add(label(messages.text("transfer.mode"), 13, C.text, true)); add(gap(6))
+        add(virtualNetwork); add(gap(4)); add(directTcp); add(gap(6)); add(modeHint); add(gap(12))
+        add(connectionPanel(null, receivePort)); add(gap(20))
         add(Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             add(label(messages.text("receive.installSection"), 11, C.green, true)); add(gap(12))
@@ -72,9 +79,30 @@ internal class ReceiveScreen(
         }))
     }
 
+    init {
+        ButtonGroup().apply { add(virtualNetwork); add(directTcp) }
+        directTcp.isSelected = true
+        virtualNetwork.addActionListener { modeManuallyChosen = true; refreshMode() }
+        directTcp.addActionListener { modeManuallyChosen = true; refreshMode() }
+        refreshMode()
+    }
+
     fun showNetworkReady(ready: Boolean) {
-        if (networkReady != ready) virtualNetwork.isSelected = ready
         networkReady = ready
-        virtualNetwork.isEnabled = ready
+        if (ready && !modeManuallyChosen && !preferredNetworkApplied) {
+            preferredNetworkApplied = true
+            virtualNetwork.isSelected = true
+        }
+        refreshMode()
+    }
+
+    fun isNetworkReady(): Boolean = networkReady
+
+    private fun refreshMode() {
+        modeHint.text = messages.text(when {
+            virtualNetwork.isSelected && !networkReady -> "transfer.networkUnavailable"
+            virtualNetwork.isSelected -> "receive.networkHint"
+            else -> "receive.tcpHint"
+        })
     }
 }

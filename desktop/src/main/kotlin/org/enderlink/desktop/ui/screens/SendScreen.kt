@@ -16,9 +16,11 @@ import org.enderlink.desktop.ui.components.playerProfileActions
 import org.enderlink.desktop.ui.components.connectionPanel
 import org.enderlink.desktop.ui.components.transferProgress
 import javax.swing.BoxLayout
+import javax.swing.ButtonGroup
 import javax.swing.JButton
 import javax.swing.JComboBox
 import javax.swing.JPanel
+import javax.swing.JRadioButton
 import javax.swing.JTextField
 
 internal class SendScreen(
@@ -36,6 +38,13 @@ internal class SendScreen(
     val ownerField = field()
     val lanNameField = field()
     val sendHost = field("127.0.0.1")
+    val virtualNetwork = JRadioButton(messages.text("send.virtualNetwork")).apply { isOpaque = false; foreground = C.text }
+    val directTcp = JRadioButton(messages.text("transfer.directTcp")).apply { isOpaque = false; foreground = C.text }
+    private val modeHint = label(" ", 12, C.muted)
+    private var networkReady = false
+    private var modeManuallyChosen = false
+    private var preferredNetworkApplied = false
+    private var tcpHost = sendHost.text
     val peerSelector = JComboBox<String>()
     private var peerAddresses = emptyList<NetworkPeerIdentity>()
     private var updatingPeers = false
@@ -71,6 +80,8 @@ internal class SendScreen(
             add(gap(7)); add(label(messages.text("player.lanNameHint"), 12, C.muted))
         }
         add(world); add(gap(20))
+        add(label(messages.text("transfer.mode"), 13, C.text, true)); add(gap(6))
+        add(virtualNetwork); add(gap(4)); add(directTcp); add(gap(6)); add(modeHint); add(gap(12))
         add(connectionPanel(sendHost, sendPort)); add(gap(8))
         add(label(messages.text("send.peerSelect"), 13, C.text, true)); add(gap(6)); add(peerSelector)
         add(gap(20))
@@ -82,10 +93,48 @@ internal class SendScreen(
     }
 
     init {
+        ButtonGroup().apply { add(virtualNetwork); add(directTcp) }
+        directTcp.isSelected = true
+        virtualNetwork.addActionListener {
+            modeManuallyChosen = true
+            tcpHost = sendHost.text
+            refreshMode()
+        }
+        directTcp.addActionListener {
+            modeManuallyChosen = true
+            peerSelector.selectedIndex = 0
+            sendHost.text = tcpHost
+            refreshMode()
+        }
         peerSelector.addActionListener {
-            if (!updatingPeers) peerAddresses.getOrNull(peerSelector.selectedIndex - 1)?.let { sendHost.text = it.ipv4 }
+            if (!updatingPeers && virtualNetwork.isSelected)
+                peerAddresses.getOrNull(peerSelector.selectedIndex - 1)?.let { sendHost.text = it.ipv4 }
         }
         showPeers(emptyList())
+        refreshMode()
+    }
+
+    fun showNetworkReady(ready: Boolean) {
+        networkReady = ready
+        if (ready && !modeManuallyChosen && !preferredNetworkApplied) {
+            preferredNetworkApplied = true
+            tcpHost = sendHost.text
+            virtualNetwork.isSelected = true
+        }
+        refreshMode()
+    }
+
+    fun isNetworkReady(): Boolean = networkReady
+
+    private fun refreshMode() {
+        val throughNetwork = virtualNetwork.isSelected
+        sendHost.isEnabled = !throughNetwork
+        peerSelector.isEnabled = throughNetwork && networkReady
+        modeHint.text = messages.text(when {
+            throughNetwork && !networkReady -> "transfer.networkUnavailable"
+            throughNetwork -> "send.networkHint"
+            else -> "send.tcpHint"
+        })
     }
 
     fun showPeers(peers: List<NetworkPeerIdentity>) {
@@ -101,6 +150,7 @@ internal class SendScreen(
         } finally { updatingPeers = false }
     }
 
-    fun selectedPeerId(): String? = peerAddresses.getOrNull(peerSelector.selectedIndex - 1)
+    fun selectedPeerId(): String? = peerAddresses.takeIf { virtualNetwork.isSelected }
+        ?.getOrNull(peerSelector.selectedIndex - 1)
         ?.takeIf { it.ipv4 == sendHost.text.trim() }?.id
 }

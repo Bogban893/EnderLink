@@ -139,8 +139,12 @@ internal class DesktopController(
         if (source != null && (!Files.isDirectory(source) || !Files.isRegularFile(source.resolve("level.dat")))) {
             dialogs.warning(messages.text("transfer.source.required")); return
         }
+        val throughNetwork = view.sendScreen.virtualNetwork.isSelected
+        val selectedPeerId = if (throughNetwork) {
+            if (!view.sendScreen.isNetworkReady()) { dialogs.warning(messages.text("transfer.networkUnavailable")); return }
+            view.sendScreen.selectedPeerId() ?: run { dialogs.warning(messages.text("send.peerRequired")); return }
+        } else null
         val target = tcpTarget(view.sendScreen.sendHost, view.sendScreen.sendPort) ?: return
-        val selectedPeerId = view.sendScreen.selectedPeerId()
         val repository = repository() ?: return
         val identity = if (source != null || view.sendScreen.lanNameField.text.isNotBlank())
             selectedPlayer(view.sendScreen.ownerField) ?: return else null
@@ -186,13 +190,12 @@ internal class DesktopController(
                     try { worldAgent.publish(repository.workingDirectory.parent, source, savesPath, owner, guest) }
                     catch (error: IOException) { throw WorldPublicationException(error) }
                 }
-                if (selectedPeerId == null) worldAgent.sendTcp(repository.workingDirectory.parent, target.host, target.port,
-                    ::statusAsync, progress::update)
-                else {
+                if (throughNetwork) {
                     if (cancelled.get()) throw InterruptedException(messages.text("status.cancelled"))
-                    worldAgent.send(repository.workingDirectory.parent, target.host, target.port, selectedPeerId,
+                    worldAgent.send(repository.workingDirectory.parent, target.host, target.port, requireNotNull(selectedPeerId),
                         ::statusAsync, progress::update)
-                }
+                } else worldAgent.sendTcp(repository.workingDirectory.parent, target.host, target.port,
+                    ::statusAsync, progress::update)
             }
             catch (error: WorldPublicationException) { throw error }
             catch (error: IOException) { throw TransferOperationException(transferId, error) }
@@ -345,6 +348,9 @@ internal class DesktopController(
         if (servers.isRunning) { dialogs.warning(messages.text("server.stopFirst")); return }
         val target = tcpTarget(null, view.receiveScreen.receivePort) ?: return
         val throughNetwork = view.receiveScreen.virtualNetwork.isSelected
+        if (throughNetwork && !view.receiveScreen.isNetworkReady()) {
+            dialogs.warning(messages.text("transfer.networkUnavailable")); return
+        }
         val repository = repository() ?: return
         val saves = minecraftDestination() ?: return
         val libraryRoot = Path.of(view.homeScreen.libraryRootField.text)

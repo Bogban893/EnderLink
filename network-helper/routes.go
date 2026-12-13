@@ -36,11 +36,11 @@ func peerIdentities(status *ipnstate.Status, prefix netip.Prefix) []map[string]a
 }
 
 func validEnderLinkID(id string) bool {
-	if len(id) != 52 {
+	if len(id) != 64 {
 		return false
 	}
 	for _, c := range id {
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+		if (c < 'a' || c > 'f') && (c < '0' || c > '9') {
 			return false
 		}
 	}
