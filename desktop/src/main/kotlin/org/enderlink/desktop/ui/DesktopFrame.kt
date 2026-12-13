@@ -57,10 +57,10 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
     val serverScreen = ServerScreen({ controller.chooseDirectory(it) }, { controller.chooseFile(it) },
         { controller.servers.startServer() }, { controller.servers.stopServer() })
     val networkScreen: NetworkScreen = NetworkScreen({ networkController.selectServer() }, { networkController.resetServer() },
-        { networkController.save() }, { networkController.save(connect = true) }, { networkController.disconnect() },
+        { networkController.save() }, { networkController.connect() }, { networkController.disconnect() },
         { networkController.probe() },
         { networkController.importConfig() }, { networkController.chooseFile(it) },
-        { networkController.groups(it) }, { networkController.chatSend() },
+        { networkController.groups(it) },
         { action, operation -> networkController.worldAction(action, operation) })
     private val actionButtons = homeScreen.actionButtons + sendScreen.actionButtons +
         receiveScreen.actionButtons + serverScreen.actionButtons

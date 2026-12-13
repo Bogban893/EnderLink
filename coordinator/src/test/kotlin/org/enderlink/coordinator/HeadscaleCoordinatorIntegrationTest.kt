@@ -3,6 +3,8 @@ package org.enderlink.coordinator
 import org.enderlink.network.groups.CoordinatorTls
 import org.enderlink.network.groups.EnrollmentClient
 import org.enderlink.network.groups.GroupClient
+import org.enderlink.network.groups.NavigatorClient
+import org.enderlink.network.groups.NavigatorConfiguration
 import org.enderlink.network.iroh.IrohProfile
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.io.IOException
@@ -67,19 +69,21 @@ class HeadscaleCoordinatorIntegrationTest {
                 }
                 val publisher = HeadscaleCliPolicyPublisher(headscale, config)
                 val enrollment = HeadscaleCliEnrollmentProvider(headscale, config)
+                val connection = NavigatorConfiguration("https://127.0.0.1:$port")
                 CoordinatorService.open(groupsPath = directory.resolve("groups.dat"),
-                    policyPublisher = publisher, enrollmentProvider = enrollment).use { service ->
+                    policyPublisher = publisher, enrollmentProvider = enrollment, configuration = connection).use { service ->
                     service.start()
                     val base = URI("http://127.0.0.1:${service.port}/")
+                    CoordinatorTls.client().use { http -> assertEquals(connection, NavigatorClient(base, http).configuration()) }
                     IrohProfile.open(directory.resolve("A")).use { a ->
                         IrohProfile.open(directory.resolve("B")).use { b ->
                             IrohProfile.open(directory.resolve("C")).use { c ->
                                 val groups = GroupClient(base)
                                 val keys = EnrollmentClient(base)
-                                val ab = groups.create(a, "AB").groups.single().id
-                                groups.invite(a, ab, b.id)
+                                val ab = groups.create(a, "AB", "network-password").groups.single().id
                                 assertFailsWith<IOException> { keys.requestKey(b) }
-                                groups.accept(b, ab)
+                                assertFailsWith<IOException> { groups.join(b, ab, "wrong") }
+                                groups.join(b, ab, "network-password")
                                 val keyA = keys.requestKey(a)
                                 val keyB = keys.requestKey(b)
                                 assertTrue(keyA.isNotBlank() && keyB.isNotBlank() && keyA != keyB)
@@ -87,6 +91,7 @@ class HeadscaleCoordinatorIntegrationTest {
                                 groups.invite(b, bc, c.id)
                                 groups.accept(c, bc)
                                 groups.revoke(a, ab, b.id)
+                                assertFailsWith<IOException> { groups.join(b, ab, "network-password") }
                                 assertEquals(setOf(c.id), groups.list(b).allowedPeers)
                                 assertTrue(keys.requestKey(c).isNotBlank())
                                 val policy = runCommand(headscale, "--config", config.toString(),

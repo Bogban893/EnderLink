@@ -3,18 +3,22 @@ package org.enderlink.desktop.ui.screens
 import org.enderlink.agent.network.NetworkSettings
 import org.enderlink.agent.network.NetworkSnapshot
 import org.enderlink.agent.network.NetworkGroupsSnapshot
-import org.enderlink.agent.network.NetworkChatSnapshot
 import org.enderlink.agent.network.WorldOperationSnapshot
+import org.enderlink.network.groups.GroupView
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.desktop.ui.components.*
-import javax.swing.BoxLayout
-import javax.swing.JButton
-import javax.swing.JCheckBox
-import javax.swing.JComboBox
-import javax.swing.JPanel
-import javax.swing.JTextField
-import javax.swing.JTextArea
+import java.awt.Component
+import java.awt.Dimension
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
+import javax.swing.*
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 import javax.swing.text.DefaultCaret
+import javax.swing.tree.DefaultMutableTreeNode
+import javax.swing.tree.DefaultTreeCellRenderer
+import javax.swing.tree.DefaultTreeModel
+import javax.swing.tree.TreePath
 
 internal class NetworkScreen(
     onSelectServer: () -> Unit,
@@ -25,10 +29,11 @@ internal class NetworkScreen(
     onProbe: () -> Unit,
     onImport: () -> Unit,
     onChooseFile: (JTextField) -> Unit,
-    onGroups: (String) -> Unit = {},
-    onChatSend: () -> Unit = {},
+    private val onGroups: (String) -> Unit = {},
     onWorldAction: (String, String) -> Unit = { _, _ -> },
+    private val copyText: (String) -> Unit = { Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(it), null) },
 ) {
+    val navigator = field().apply { toolTipText = messages.text("vpn.navigatorHint") }
     val useDefault = JCheckBox(messages.text("vpn.defaultServer"), true).apply { isOpaque = false; foreground = C.text }
     val address = field()
     val helper = field()
@@ -40,41 +45,56 @@ internal class NetworkScreen(
     val autoConnect = JCheckBox(messages.text("vpn.autoConnect")).apply { isOpaque = false; foreground = C.text }
     val stateLabel = label(messages.text("vpn.startingAgent"), 15, C.muted)
     val details = label(" ", 13, C.muted)
-    val routeResults = javax.swing.JTextArea().apply {
-        isEditable = false; isOpaque = false; foreground = C.muted; lineWrap = true; wrapStyleWord = true
-        font = font(12); alignmentX = 0f
-        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
-    }
-    val errorLabel = javax.swing.JTextArea().apply {
-        isEditable = false; isOpaque = false; foreground = C.red; lineWrap = true; wrapStyleWord = true
-        font = font(13); alignmentX = 0f
-        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
-    }
+    val routeResults = textArea(0)
+    val errorLabel = textArea(0).apply { foreground = C.red; isVisible = false }
+    val probePeer = field()
+    val probeButton = BlockButton(messages.text("vpn.probe")).apply { addActionListener { onProbe() } }
+    val probeResult = textArea(0)
+    val connectButton = BlockButton(messages.text("vpn.connect"), true).apply { addActionListener { onConnect() } }
+    val disconnectButton = BlockButton(messages.text("vpn.disconnect")).apply { addActionListener { onDisconnect() } }
     private val settingButtons = mutableListOf<JButton>()
     private val groupButtons = mutableListOf<JButton>()
-    val groupName = field()
-    val groupId = field()
-    val memberId = field()
-    private val groupSelector = JComboBox<String>()
-    private var shownGroupIds = emptyList<String>()
-    private var acceptedGroupIds = emptySet<String>()
-    private var ownId = ""
-    private var latestChat: NetworkChatSnapshot? = null
+    private val groupRoot = DefaultMutableTreeNode()
+    private val groupModel = DefaultTreeModel(groupRoot)
+    val networks = JTree(groupModel).apply {
+        isRootVisible = false; showsRootHandles = true; visibleRowCount = 4; rowHeight = UiScale.px(30)
+        background = C.input; foreground = C.text; font = font(13); scrollsOnExpand = false
+        selectionModel.selectionMode = javax.swing.tree.TreeSelectionModel.SINGLE_TREE_SELECTION
+        cellRenderer = object : DefaultTreeCellRenderer() {
+            override fun getTreeCellRendererComponent(tree: JTree, value: Any?, selected: Boolean, expanded: Boolean,
+                                                       leaf: Boolean, row: Int, focused: Boolean): Component {
+                super.getTreeCellRendererComponent(tree, value, selected, expanded, leaf, row, focused)
+                backgroundSelectionColor = C.greenDark; backgroundNonSelectionColor = C.input
+                textSelectionColor = C.text; textNonSelectionColor = C.text
+                foreground = C.text; background = if (selected) C.greenDark else C.input
+                putClientProperty("html.disable", true)
+                icon = null
+                text = when (val item = (value as? DefaultMutableTreeNode)?.userObject) {
+                    is GroupView -> item.name + if (item.accepted) " (${item.members.size})" else " · " + messages.text("vpn.groupInvited")
+                    is Member -> (if (item.id == lastGroups?.ownId) messages.text("vpn.thisComputer") else item.id.take(12) + "…") +
+                        " · " + item.ip.ifBlank { messages.text("vpn.peerNoAddress") } + " · " +
+                        messages.text(when (item.online) { true -> "vpn.peerOnline"; false -> "vpn.peerOffline"; null -> "vpn.peerUnknown" })
+                    else -> ""
+                }
+                return this
+            }
+        }
+    }
+    private val emptyNetworks = label(messages.text("vpn.groupsEmpty"), 13, C.muted)
+    private val selectedId = label(" ", 12, C.muted)
+    private val copyId = BlockButton(messages.text("vpn.copyNetworkId")).apply {
+        addActionListener { selectedGroup()?.let { copyText(it.id) } }
+    }
+    private val actionsButton = BlockButton(messages.text("vpn.networkActions")).apply {
+        addActionListener { groupActions().show(this, 0, height) }
+    }
     private var lastGroups: NetworkGroupsSnapshot? = null
-    private var lastChatError = ""
-    val chatInput = field()
-    val chatHistory = javax.swing.JTextArea(8, 48).apply {
-        isEditable = false; lineWrap = true; wrapStyleWord = true; font = font(12)
-        background = C.background; foreground = C.text
-        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
-    }
-    private val chatStatus = label(" ", 12, C.muted)
+    private data class Member(val id: String, val ip: String, val online: Boolean?)
+    private var treeState = emptyList<Pair<GroupView, List<Member>>>()
+    private var latest: NetworkSnapshot? = null
+    private var busy = true
     private var latestWorld: WorldOperationSnapshot? = null
-    private val worldStatus = javax.swing.JTextArea(5, 48).apply {
-        isEditable = false; lineWrap = true; wrapStyleWord = true; font = font(12)
-        background = C.background; foreground = C.text
-        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
-    }
+    private val worldStatus = textArea(4)
     private val worldApprove = BlockButton(messages.text("vpn.worldApprove"), true).apply {
         addActionListener { latestWorld?.operationId?.let { onWorldAction("approve", it) } }
     }
@@ -84,92 +104,213 @@ internal class NetworkScreen(
     private val worldCancel = BlockButton(messages.text("vpn.worldCancel")).apply {
         addActionListener { latestWorld?.operationId?.let { onWorldAction("cancel", it) } }
     }
-    private val chatSendButton = BlockButton(messages.text("vpn.chatSend"), true).apply {
-        addActionListener { onChatSend() }
+    val worldPanel = Surface().apply {
+        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+        add(label(messages.text("vpn.worldSection"), 11, C.green, true)); add(gap(8))
+        add(JScrollPane(worldStatus).apply { alignmentX = 0f })
+        add(gap(8)); add(horizontal(worldApprove, worldReject, worldCancel))
+        isVisible = false
     }
-    private val groupsText = javax.swing.JTextArea(7, 48).apply {
-        isEditable = false; lineWrap = true; wrapStyleWord = true; font = font(12)
-        background = C.background; foreground = C.text
-        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
+    val advancedPanel = stack().apply {
+        add(label(messages.text("vpn.setupHint"), 12, C.muted)); add(gap(12))
+        add(button("vpn.importConfig", onImport)); add(gap(12))
+        add(autoConnect); add(gap(12))
+        for ((key, input) in listOf("vpn.hostname" to hostname, "vpn.helper" to helper,
+            "vpn.caFile" to caFile, "vpn.coordinator" to coordinator, "vpn.keyFile" to keyFile, "vpn.prefix" to prefix)) {
+            add(label(messages.text(key), 13, C.text, true)); add(gap(6))
+            if (input in listOf(helper, keyFile, caFile)) add(horizontal(input, button("action.select") { onChooseFile(input) }))
+            else add(input)
+            add(gap(12))
+        }
+        add(button("vpn.save", onSave)); add(gap(20))
+        add(label(messages.text("vpn.legacyServer"), 13, C.text, true)); add(gap(8))
+        add(useDefault); add(gap(8)); add(address); add(gap(8))
+        add(horizontal(button("vpn.applyServer", onSelectServer), button("vpn.resetServer", onResetServer)))
     }
-    val connectButton = BlockButton(messages.text("vpn.connect"), true).apply { addActionListener { onConnect() } }
-    val disconnectButton = BlockButton(messages.text("vpn.disconnect")).apply { addActionListener { onDisconnect() } }
-    val probePeer = field()
-    val probeButton = BlockButton(messages.text("vpn.probe")).apply { addActionListener { onProbe() } }
-    val probeResult = javax.swing.JTextArea().apply {
-        isEditable = false; isOpaque = false; foreground = C.muted; lineWrap = true; wrapStyleWord = true
-        font = font(13); alignmentX = 0f
-        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
+    val diagnosticsPanel = stack().apply {
+        add(label(messages.text("vpn.backgroundHint"), 12, C.muted)); add(gap(12))
+        add(routeResults); add(gap(16))
+        add(label(messages.text("vpn.probePeer"), 13, C.text, true)); add(gap(6))
+        add(horizontal(probePeer, probeButton)); add(gap(8)); add(probeResult)
     }
-    private var latest: NetworkSnapshot? = null
-    private var busy = true
-
+    private val worldSection = stack().apply { add(worldPanel); add(gap(14)); isVisible = false }
+    private val settingsMenuButton = BlockButton("⚙").apply {
+        preferredSize = Dimension(44, 43); maximumSize = preferredSize
+        border = javax.swing.border.EmptyBorder(10, 8, 12, 8)
+        toolTipText = messages.text("vpn.advanced")
+        accessibleContext.accessibleName = messages.text("vpn.advanced")
+        addActionListener {
+            JPopupMenu().apply {
+                for ((content, title) in listOf(advancedPanel to "vpn.advanced", diagnosticsPanel to "vpn.diagnostics"))
+                    add(JMenuItem(messages.text(title)).apply { addActionListener { showDialog(content, title) } })
+            }.show(this, 0, height)
+        }
+    }
     val panel: JPanel = page(messages.text("vpn.title"), messages.text("vpn.description")).apply {
         add(Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            add(stateLabel); add(gap(10)); add(details); add(gap(8)); add(routeResults); add(gap(10)); add(errorLabel)
-            add(gap(12)); add(horizontal(connectButton, disconnectButton))
-            add(gap(10)); add(label(messages.text("vpn.backgroundHint"), 12, C.muted))
-            add(gap(14)); add(label(messages.text("vpn.probePeer"), 13, C.text, true))
-            add(gap(6)); add(horizontal(probePeer, probeButton)); add(gap(6)); add(probeResult)
-        }); add(gap(18))
+            add(horizontal(stateLabel, details, connectButton, disconnectButton, settingsMenuButton))
+            add(gap(12)); add(label(messages.text("vpn.navigator"), 13, C.text, true)); add(gap(6)); add(navigator)
+            add(gap(6)); add(label(messages.text("vpn.navigatorHint"), 12, C.muted)); add(gap(8)); add(errorLabel)
+        }); add(gap(14))
+        add(worldSection)
         add(Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            add(label(messages.text("vpn.worldSection"), 11, C.green, true)); add(gap(8))
-            add(javax.swing.JScrollPane(worldStatus).apply { alignmentX = 0f })
-            add(gap(8)); add(horizontal(worldApprove, worldReject, worldCancel))
-        }); add(gap(18))
-        add(Surface().apply {
-            layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            add(label(messages.text("vpn.serverSection"), 11, C.green, true)); add(gap(10))
-            add(useDefault); add(gap(8)); add(address); add(gap(10))
-            add(horizontal(button("vpn.applyServer", onSelectServer), button("vpn.resetServer", onResetServer)))
-            add(gap(10)); add(label(messages.text("vpn.sameServerHint"), 12, C.muted))
-        }); add(gap(18))
-        add(Surface().apply {
-            layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            add(label(messages.text("vpn.setupSection"), 11, C.green, true)); add(gap(10))
-            add(button("vpn.importConfig", onImport)); add(gap(12))
-            for ((key, input) in listOf("vpn.helper" to helper, "vpn.hostname" to hostname,
-                "vpn.coordinator" to coordinator, "vpn.keyFile" to keyFile, "vpn.caFile" to caFile, "vpn.prefix" to prefix)) {
-                add(label(messages.text(key), 13, C.text, true)); add(gap(6))
-                if (input in listOf(helper, keyFile, caFile)) add(horizontal(input, button("action.select") { onChooseFile(input) }))
-                else add(input)
-                add(gap(12))
-            }
-            add(autoConnect); add(gap(10)); add(button("vpn.save", onSave))
-            add(gap(10)); add(label(messages.text("vpn.setupHint"), 12, C.muted))
-        }); add(gap(18))
-        add(Surface().apply {
-            layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            add(label(messages.text("vpn.groupsSection"), 11, C.green, true)); add(gap(8))
-            add(label(messages.text("vpn.groupsHint"), 12, C.muted)); add(gap(8))
-            add(horizontal(groupButton("vpn.groupsRefresh", "list", onGroups),
-                groupButton("vpn.groupsCreate", "create", onGroups)))
-            add(gap(8)); add(label(messages.text("vpn.groupSelect"), 13, C.text, true)); add(gap(5)); add(groupSelector)
-            add(gap(8)); add(label(messages.text("vpn.groupName"), 13, C.text, true)); add(gap(5)); add(groupName)
-            add(gap(8)); add(label(messages.text("vpn.groupId"), 13, C.text, true)); add(gap(5)); add(groupId)
-            add(gap(8)); add(label(messages.text("vpn.memberId"), 13, C.text, true)); add(gap(5)); add(memberId)
-            add(gap(8)); add(horizontal(groupButton("vpn.groupsInvite", "invite", onGroups),
-                groupButton("vpn.groupsAccept", "accept", onGroups), groupButton("vpn.groupsLeave", "leave", onGroups)))
-            add(gap(6)); add(horizontal(groupButton("vpn.groupsRevoke", "revoke", onGroups),
-                groupButton("vpn.groupsDelete", "delete", onGroups)))
-            add(gap(10)); add(javax.swing.JScrollPane(groupsText).apply { alignmentX = 0f })
-            add(gap(16)); add(label(messages.text("vpn.chatSection"), 11, C.green, true)); add(gap(8))
-            add(javax.swing.JScrollPane(chatHistory).apply { alignmentX = 0f })
-            add(gap(8)); add(horizontal(chatInput, chatSendButton)); add(gap(5)); add(chatStatus)
+            add(horizontal(groupButton("vpn.groupsCreate", "create"), groupButton("vpn.groupsJoin", "join"),
+                groupButton("vpn.groupsRefresh", "list")))
+            add(gap(12)); add(emptyNetworks)
+            add(JScrollPane(networks).apply { alignmentX = 0f; preferredSize = Dimension(540, UiScale.px(135)) })
+            add(gap(8)); add(selectedId); add(gap(8)); add(horizontal(copyId, actionsButton))
         })
         useDefault.addActionListener { refreshEnabled() }
-        groupSelector.addActionListener {
-            shownGroupIds.getOrNull(groupSelector.selectedIndex)?.let { groupId.text = it }
-            renderChat()
-        }
+        navigator.document.addDocumentListener(object : DocumentListener {
+            override fun insertUpdate(event: DocumentEvent) = refreshEnabled()
+            override fun removeUpdate(event: DocumentEvent) = refreshEnabled()
+            override fun changedUpdate(event: DocumentEvent) = refreshEnabled()
+        })
+        networks.addTreeSelectionListener { refreshEnabled() }
     }
 
-    init { showWorldOperation(WorldOperationSnapshot(0, "", "IDLE", "", "", 0, 0)); refreshEnabled() }
+    init { refreshEnabled() }
+
+    private fun textArea(rows: Int) = JTextArea(rows, 45).apply {
+        isEditable = false; lineWrap = true; wrapStyleWord = true; font = font(13)
+        background = C.panel; foreground = C.muted; alignmentX = 0f
+        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
+    }
+
+    private fun showDialog(content: JPanel, titleKey: String) {
+        JOptionPane.showMessageDialog(panel, scroll(content).apply { preferredSize = Dimension(640, 430) },
+            messages.text(titleKey), JOptionPane.PLAIN_MESSAGE)
+    }
+
+    private fun button(key: String, action: () -> Unit) = BlockButton(messages.text(key)).apply {
+        settingButtons += this; addActionListener { action() }
+    }
+
+    private fun groupButton(key: String, action: String) = BlockButton(messages.text(key)).apply {
+        groupButtons += this; addActionListener { onGroups(action) }
+    }
+
+    fun selectedGroup(): GroupView? {
+        val node = networks.lastSelectedPathComponent as? DefaultMutableTreeNode ?: return null
+        return node.userObject as? GroupView ?: (node.parent as? DefaultMutableTreeNode)?.userObject as? GroupView
+    }
+
+    private fun selectedMember(): Member? = (networks.lastSelectedPathComponent as? DefaultMutableTreeNode)?.userObject as? Member
+    fun selectedMemberId(): String = selectedMember()?.id.orEmpty()
+
+    fun groupIds(): Set<String> = lastGroups?.result?.groups.orEmpty().map { it.id }.toSet()
+
+    fun groupActions(): JPopupMenu = JPopupMenu().apply {
+        val group = selectedGroup() ?: return@apply
+        val selectedMember = selectedMemberId()
+        selectedMember()?.let { member ->
+            if (member.ip.isNotBlank()) add(JMenuItem(messages.text("vpn.copyPeerIp")).apply {
+                addActionListener { copyText(member.ip) }
+            })
+            add(JMenuItem(messages.text("vpn.copyMemberId")).apply { addActionListener { copyText(member.id) } })
+            addSeparator()
+        }
+        val owner = group.ownerId == lastGroups?.ownId
+        val actions = when {
+            !group.accepted -> listOf("accept" to "vpn.groupsAccept", "leave" to "vpn.declineInvitation")
+            owner -> buildList {
+                add("invite" to "vpn.groupsInvite")
+                if (selectedMemberId().isNotBlank() && selectedMemberId() != lastGroups?.ownId) add("revoke" to "vpn.groupsRevoke")
+                add("delete" to "vpn.groupsDelete")
+            }
+            else -> listOf("leave" to "vpn.groupsLeave")
+        }
+        for ((action, key) in actions) add(JMenuItem(messages.text(key)).apply {
+            isEnabled = !busy
+            addActionListener {
+                if (selectedGroup()?.id == group.id && selectedMemberId() == selectedMember) onGroups(action)
+            }
+        })
+    }
+
+    fun showGroups(snapshot: NetworkGroupsSnapshot, preferredGroup: String? = null) {
+        lastGroups = snapshot
+        rebuildNetworks(preferredGroup)
+        refreshEnabled()
+    }
+
+    fun clearGroups() {
+        lastGroups = null
+        rebuildNetworks()
+        refreshEnabled()
+    }
+
+    private fun rebuildNetworks(preferredGroup: String? = null) {
+        val ownId = lastGroups?.ownId
+        val newState = lastGroups?.result?.groups.orEmpty().map { group ->
+            group to group.members.sorted().flatMap { id ->
+                val peers = latest?.peerIdentities.orEmpty().filter { it.id == id }
+                when {
+                    id == ownId -> listOf(Member(id, latest?.ipv4.orEmpty(), latest?.state == "READY"))
+                    latest?.state != "READY" || peers.isEmpty() -> listOf(Member(id, "", null))
+                    else -> peers.map { peer -> Member(id, peer.ipv4, peer.online) }
+                }
+            }
+        }
+        if (newState == treeState && preferredGroup == null) return
+        val selected = preferredGroup ?: selectedGroup()?.id
+        val member = if (preferredGroup == null) selectedMember() else null
+        val expanded = (0 until groupRoot.childCount).mapNotNull { index ->
+            val node = groupRoot.getChildAt(index) as DefaultMutableTreeNode
+            if (networks.isExpanded(TreePath(node.path))) (node.userObject as GroupView).id else null
+        }.toSet()
+        val previousIds = treeState.map { it.first.id }.toSet()
+        treeState = newState
+        groupRoot.removeAllChildren()
+        var selection: DefaultMutableTreeNode? = null
+        for ((group, members) in newState) {
+            val node = DefaultMutableTreeNode(group)
+            groupRoot.add(node)
+            if (group.id == selected) selection = node
+            for (peer in members) {
+                val child = DefaultMutableTreeNode(peer)
+                node.add(child)
+                if (group.id == selected && peer.id == member?.id && peer.ip == member.ip) selection = child
+            }
+        }
+        groupModel.reload()
+        for (index in 0 until groupRoot.childCount) {
+            val node = groupRoot.getChildAt(index) as DefaultMutableTreeNode
+            val id = (node.userObject as GroupView).id
+            if (id in expanded || id !in previousIds) networks.expandPath(TreePath(node.path))
+        }
+        val target = selection ?: groupRoot.children().asSequence().firstOrNull() as? DefaultMutableTreeNode
+        networks.selectionPath = target?.let { TreePath(it.path) }
+        emptyNetworks.isVisible = newState.isEmpty()
+        selectedId.text = selectedGroup()?.let { messages.text("vpn.selectedNetworkId", it.id) } ?: " "
+    }
+
+    private fun JTextArea.updateText(value: String) { if (text != value) text = value }
+
+    fun showSettings(settings: NetworkSettings) {
+        navigator.text = settings.coordinatorUrl
+        useDefault.isSelected = settings.useDefaultServer
+        address.text = settings.customServer
+        helper.text = settings.helperExecutable
+        hostname.text = settings.hostname
+        keyFile.text = settings.authKeyFile
+        coordinator.text = settings.coordinatorUrl
+        caFile.text = settings.tlsCaFile
+        prefix.text = settings.ipv4Prefix
+        autoConnect.isSelected = settings.autoConnect
+        refreshEnabled()
+    }
+
+    fun editedSettings(current: NetworkSettings): NetworkSettings = current.copy(helperExecutable = helper.text.trim(),
+        hostname = hostname.text.trim(), authKeyFile = keyFile.text.trim(), tlsCaFile = caFile.text.trim(),
+        ipv4Prefix = prefix.text.trim(), autoConnect = autoConnect.isSelected, coordinatorUrl = coordinator.text.trim())
 
     fun showWorldOperation(snapshot: WorldOperationSnapshot) {
         latestWorld = snapshot
+        worldPanel.isVisible = snapshot.state != "IDLE"
+        worldSection.isVisible = worldPanel.isVisible
         val status = if (snapshot.state == "IDLE") messages.text("vpn.worldIdle") else buildString {
             append(messages.text("vpn.worldOperation", snapshot.operationId, snapshot.kind, snapshot.state, snapshot.phase))
             if (snapshot.repository.orEmpty().isNotBlank()) append("\n").append(messages.text("vpn.worldRepository", snapshot.repository))
@@ -191,116 +332,17 @@ internal class NetworkScreen(
         worldCancel.isEnabled = snapshot.state in setOf("RUNNING", "WAITING_APPROVAL") && snapshot.phase != "ACTIVATION"
     }
 
-    private fun button(key: String, action: () -> Unit) = BlockButton(messages.text(key)).apply {
-        settingButtons += this; addActionListener { action() }
-    }
-
-    private fun groupButton(key: String, action: String, callback: (String) -> Unit) =
-        BlockButton(messages.text(key)).apply { groupButtons += this; addActionListener { callback(action) } }
-
-    fun showGroups(snapshot: NetworkGroupsSnapshot) {
-        if (snapshot.server == lastGroups?.server && snapshot.ownId == lastGroups?.ownId &&
-            snapshot.result.groups == lastGroups?.result?.groups) return
-        lastGroups = snapshot
-        val groups = snapshot.result.groups
-        ownId = snapshot.ownId
-        val selected = groupId.text.trim()
-        shownGroupIds = groups.map { it.id }
-        acceptedGroupIds = groups.filter { it.accepted }.map { it.id }.toSet()
-        groupSelector.removeAllItems()
-        groups.forEach { group -> groupSelector.addItem(group.name + " — " + group.id) }
-        groupSelector.selectedIndex = shownGroupIds.indexOf(selected).takeIf { it >= 0 }
-            ?: if (groups.isEmpty()) -1 else 0
-        if (groups.isEmpty()) groupId.text = ""
-        groupsText.updateText(messages.text("vpn.ownId", snapshot.ownId) + "\n" +
-            if (groups.isEmpty()) messages.text("vpn.groupsEmpty") else groups.joinToString("\n\n") { group ->
-                val status = messages.text(if (group.accepted) "vpn.groupAccepted" else "vpn.groupInvited")
-                "${group.name} [$status]\n${group.id}\n" +
-                    messages.text("vpn.groupOwner", group.ownerId) + "\n" +
-                    if (group.accepted) messages.text("vpn.groupMembers", group.members.sorted().joinToString(", ")) +
-                        if (group.invited.isEmpty()) "" else "\n" + messages.text("vpn.groupPending", group.invited.sorted().joinToString(", "))
-                    else ""
-            })
-        renderChat()
-        refreshEnabled()
-    }
-
-    fun clearGroups() {
-        lastGroups = null
-        shownGroupIds = emptyList()
-        acceptedGroupIds = emptySet()
-        ownId = ""
-        latestChat = null
-        lastChatError = ""
-        chatStatus.text = " "
-        groupSelector.removeAllItems()
-        groupId.text = ""
-        groupsText.updateText(messages.text("vpn.groupsEmpty"))
-        renderChat()
-        refreshEnabled()
-    }
-
-    fun showChat(snapshot: NetworkChatSnapshot) {
-        latestChat = snapshot
-        if (snapshot.error != lastChatError) {
-            lastChatError = snapshot.error
-            chatStatus.text = snapshot.error.ifBlank { " " }
-        }
-        renderChat()
-    }
-
-    fun chatSent(delivered: Int, online: Int) {
-        chatInput.text = ""
-        chatStatus.text = messages.text("vpn.chatDelivered", delivered.toString(), online.toString())
-    }
-
-    fun chatFailed(message: String) { chatStatus.text = message }
-
-    private fun renderChat() {
-        val selected = shownGroupIds.getOrNull(groupSelector.selectedIndex)
-        val text = if (selected == null) messages.text("vpn.chatSelectGroup")
-        else if (selected !in acceptedGroupIds) messages.text("vpn.chatAcceptFirst") else {
-            val entries = latestChat?.messages.orEmpty().filter { it.groupId == selected }
-            if (entries.isEmpty()) messages.text("vpn.chatEmpty") else entries.joinToString("\n") { message ->
-                val sender = if (message.senderId == ownId) messages.text("vpn.chatYou") else message.senderId.take(12)
-                "$sender: ${message.text}"
-            }
-        }
-        chatHistory.updateText(text)
-    }
-
-    private fun JTextArea.updateText(value: String) {
-        if (text != value) text = value
-    }
-
-    fun showSettings(settings: NetworkSettings) {
-        useDefault.isSelected = settings.useDefaultServer
-        address.text = settings.customServer
-        helper.text = settings.helperExecutable
-        hostname.text = settings.hostname
-        keyFile.text = settings.authKeyFile
-        coordinator.text = settings.coordinatorUrl
-        caFile.text = settings.tlsCaFile
-        prefix.text = settings.ipv4Prefix
-        autoConnect.isSelected = settings.autoConnect
-        refreshEnabled()
-    }
-
-    fun editedSettings(current: NetworkSettings): NetworkSettings = current.copy(helperExecutable = helper.text.trim(),
-        hostname = hostname.text.trim(), authKeyFile = keyFile.text.trim(), tlsCaFile = caFile.text.trim(),
-        ipv4Prefix = prefix.text.trim(), autoConnect = autoConnect.isSelected,
-        coordinatorUrl = coordinator.text.trim())
-
     fun render(snapshot: NetworkSnapshot) {
         latest = snapshot
         stateLabel.text = messages.text("vpn.state.${snapshot.state.lowercase()}")
         stateLabel.foreground = if (snapshot.state == "READY") C.green else C.muted
         details.text = when {
-            snapshot.ipv4.isNotBlank() -> messages.text("vpn.addressAndPeers", snapshot.ipv4, snapshot.peerCount.toString())
-            snapshot.settings.selectedServer.isNotBlank() -> snapshot.settings.selectedServer
+            snapshot.ipv4.isNotBlank() -> messages.text("vpn.virtualIp", snapshot.ipv4)
+            snapshot.settings.selectedServer.isNotBlank() -> messages.text("vpn.chooseNetworkHint")
             else -> messages.text("vpn.defaultUnavailable")
         }
-        errorLabel.updateText(listOf(snapshot.error, snapshot.lanDiscoveryError.takeIf(String::isNotBlank)?.let {
+        details.isVisible = snapshot.ipv4.isNotBlank()
+        showError(listOf(snapshot.error, snapshot.lanDiscoveryError.takeIf(String::isNotBlank)?.let {
             messages.text("vpn.lanDiscoveryError", it)
         }.orEmpty()).filter(String::isNotBlank).joinToString("\n"))
         val routes = if (snapshot.state == "READY") {
@@ -331,10 +373,15 @@ internal class NetworkScreen(
                 else -> messages.text("vpn.probeFailed", result.peer, result.message)
             }
         } ?: " ")
+        rebuildNetworks()
         refreshEnabled()
     }
 
-    fun showError(message: String) { errorLabel.updateText(message) }
+    fun showError(message: String) {
+        errorLabel.updateText(message)
+        errorLabel.isVisible = message.isNotBlank()
+    }
+
     fun setBusy(value: Boolean) { busy = value; refreshEnabled() }
 
     private fun refreshEnabled() {
@@ -343,15 +390,18 @@ internal class NetworkScreen(
         listOf(helper, hostname, keyFile, coordinator, caFile, prefix).forEach { it.isEnabled = idle }
         useDefault.isEnabled = idle; autoConnect.isEnabled = idle
         address.isEnabled = idle && !useDefault.isSelected
-        connectButton.isEnabled = idle && latest?.settings?.selectedServer?.isNotBlank() == true
+        navigator.isEnabled = idle
+        connectButton.isVisible = latest?.active != true
+        disconnectButton.isVisible = latest?.active == true
+        connectButton.isEnabled = idle && (navigator.text.isNotBlank() || latest?.settings?.selectedServer?.isNotBlank() == true)
         disconnectButton.isEnabled = !busy && latest?.active == true && latest?.state != "DISCONNECTING"
         probePeer.isEnabled = !busy && latest?.state == "READY"
         probeButton.isEnabled = probePeer.isEnabled
-        val groupsAvailable = !busy && latest?.settings?.coordinatorUrl?.isNotBlank() == true
+        val groupsAvailable = !busy && (navigator.text.isNotBlank() || latest?.settings?.coordinatorUrl?.isNotBlank() == true)
         groupButtons.forEach { it.isEnabled = groupsAvailable }
-        listOf(groupName, groupId, memberId).forEach { it.isEnabled = groupsAvailable }
-        groupSelector.isEnabled = groupsAvailable
-        chatInput.isEnabled = groupsAvailable && shownGroupIds.getOrNull(groupSelector.selectedIndex) in acceptedGroupIds
-        chatSendButton.isEnabled = chatInput.isEnabled
+        networks.isEnabled = !busy
+        copyId.isEnabled = selectedGroup() != null
+        actionsButton.isEnabled = groupsAvailable && selectedGroup() != null
+        selectedId.text = selectedGroup()?.let { messages.text("vpn.selectedNetworkId", it.id) } ?: " "
     }
 }

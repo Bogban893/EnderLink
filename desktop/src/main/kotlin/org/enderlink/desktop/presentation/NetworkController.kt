@@ -3,8 +3,11 @@ package org.enderlink.desktop.presentation
 import org.enderlink.agent.network.NetworkAgentClient
 import org.enderlink.agent.network.NetworkSnapshot
 import org.enderlink.agent.network.normalizeNetworkServer
+import org.enderlink.agent.network.normalizeCoordinatorUrl
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.desktop.ui.screens.NetworkScreen
+import org.enderlink.desktop.ui.dialogs.NetworkDialogs
+import org.enderlink.desktop.ui.dialogs.NetworkGroupCredentials
 import java.awt.Component
 import java.io.Closeable
 import java.io.IOException
@@ -15,8 +18,9 @@ import javax.swing.JTextField
 import javax.swing.SwingUtilities
 
 internal class NetworkController(private val view: NetworkScreen, private val parent: Component,
-                                 private val onSnapshot: (NetworkSnapshot) -> Unit = {}) : Closeable {
-    private val client = NetworkAgentClient()
+                                 private val onSnapshot: (NetworkSnapshot) -> Unit = {},
+                                 private val client: NetworkAgentClient = NetworkAgentClient(),
+                                 private val promptGroup: (String) -> NetworkGroupCredentials? = NetworkDialogs(parent)::group) : Closeable {
     private val commands = Executors.newSingleThreadExecutor { task -> Thread(task, "enderlink-network-action").apply { isDaemon = true } }
     @Volatile private var closed = false
     private var latest: NetworkSnapshot? = null // EDT only
@@ -24,9 +28,7 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
     private var automaticGroupsPending = "" // EDT only
     private var groupsEpoch = 0L // EDT only
     private var nextGroupsRefreshAt = 0L // EDT only
-    @Volatile private var chatEpoch = 0L
     private var watchThread: Thread? = null
-    private var chatThread: Thread? = null
     private var worldThread: Thread? = null
 
     fun start() {
@@ -54,30 +56,6 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
                 }
             }
         }, "enderlink-network-observer").apply { isDaemon = true; start() }
-        chatThread = Thread({
-            var sequence = -1L
-            var observedEpoch = -1L
-            var instanceId = ""
-            while (!closed) {
-                try {
-                    val agent = client.ensureRunning()
-                    if (agent.instanceId != instanceId) { sequence = -1; instanceId = agent.instanceId }
-                    val epoch = chatEpoch
-                    if (observedEpoch != epoch) { sequence = -1L; observedEpoch = epoch }
-                    val snapshot = client.chatWatch(sequence)
-                    if (chatEpoch != epoch) continue
-                    sequence = snapshot.sequence
-                    SwingUtilities.invokeLater {
-                        if (!closed && latest?.settings?.coordinatorUrl == snapshot.server) view.showChat(snapshot)
-                    }
-                } catch (error: IOException) {
-                    if (!closed) {
-                        SwingUtilities.invokeLater { if (!closed) view.chatFailed(error.message ?: messages.text("vpn.agentUnavailable")) }
-                        try { Thread.sleep(1000) } catch (_: InterruptedException) { return@Thread }
-                    }
-                }
-            }
-        }, "enderlink-chat-observer").apply { isDaemon = true; start() }
         worldThread = Thread({
             var sequence = -1L
             var instanceId = ""
@@ -107,7 +85,7 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
 
     fun resetServer() = submit { client.selectServer(true) }
 
-    fun save(connect: Boolean = false) {
+    fun save() {
         val current = latest ?: run { view.showError(messages.text("vpn.agentUnavailable")); return }
         val settings = view.editedSettings(current.settings)
         val useDefault = view.useDefault.isSelected
@@ -116,52 +94,75 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
             val selected = if (useDefault) settings.defaultServer else normalizeNetworkServer(address)
             if (selected != settings.selectedServer || useDefault != settings.useDefaultServer) throw IOException(messages.text("vpn.applyServerFirst"))
             client.configure(settings)
-            if (connect) client.connect() else client.status()
+            client.status()
         }
+    }
+
+    fun connect() {
+        val navigator = view.navigator.text.trim()
+        val caFile = view.caFile.text.trim()
+        submit {
+            val network = prepareNavigator(navigator, caFile)
+            if (network.settings.coordinatorUrl.isNotBlank() && client.groups("list").result.groups.none { it.accepted })
+                throw IOException(messages.text("vpn.joinFirst"))
+            client.connect()
+        }
+    }
+
+    /** Runs only on the command executor; legacy imports keep their manual configuration. */
+    private fun prepareNavigator(address: String, caFile: String): NetworkSnapshot {
+        val current = client.status()
+        if (address.isBlank() || normalizeCoordinatorUrl(address) == current.settings.coordinatorUrl) return current
+        return client.selectNavigator(address, caFile)
     }
 
     fun disconnect() = submit { client.disconnect() }
 
-    fun probe() = submit { client.probe(view.probePeer.text.trim()) }
-
-    fun groups(action: String) {
-        if (action == "delete" && JOptionPane.showConfirmDialog(parent, messages.text("vpn.deleteGroupConfirm"),
-                messages.text("vpn.groupsDelete"), JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return
-        val group = view.groupId.text.trim()
-        val member = view.memberId.text.trim()
-        val name = view.groupName.text.trim()
-        view.setBusy(true)
-        commands.execute {
-            val result = runCatching { client.ensureRunning(); client.groups(action, group, member, name) }
-            SwingUtilities.invokeLater {
-                if (!closed) {
-                    view.setBusy(false)
-                    result.onSuccess { if (latest?.settings?.coordinatorUrl == it.server) view.showGroups(it) }
-                        .onFailure { view.showError(it.message ?: messages.text("vpn.agentUnavailable")) }
-                }
-            }
-        }
+    fun probe() {
+        val peer = view.probePeer.text.trim()
+        submit { client.probe(peer) }
     }
 
-    fun chatSend() {
-        val group = view.groupId.text.trim()
-        val message = view.chatInput.text
+    fun groups(action: String) {
+        val selected = view.selectedGroup()
+        val selectedMember = view.selectedMemberId()
+        val selectedServer = latest?.settings?.coordinatorUrl
+        val credentials = if (action in setOf("create", "join")) promptGroup(action) ?: return else null
+        if (action in setOf("delete", "leave", "revoke") && JOptionPane.showConfirmDialog(parent,
+                messages.text(if (action == "delete") "vpn.deleteGroupConfirm" else "vpn.leaveOrRevokeConfirm"),
+                messages.text("vpn.networkActions"), JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return
+        val group = credentials?.groupId ?: selected?.id.orEmpty()
+        val member = if (action == "invite") JOptionPane.showInputDialog(parent, messages.text("vpn.memberId"))?.trim() ?: return
+            else selectedMember
+        val navigator = view.navigator.text.trim()
+        val caFile = view.caFile.text.trim()
+        val previousGroups = view.groupIds()
         view.setBusy(true)
         commands.execute {
             val result = runCatching {
                 client.ensureRunning()
-                val receipt = client.chatSend(group, message)
-                receipt to client.chatStatus()
+                val network = if (action in setOf("create", "join", "list")) prepareNavigator(navigator, caFile)
+                    else client.status().also {
+                        if (it.settings.coordinatorUrl != selectedServer) throw IOException(messages.text("vpn.networkChanged"))
+                    }
+                if (network.settings.coordinatorUrl.isBlank()) throw IOException(messages.text("vpn.navigatorRequired"))
+                val groups = client.groups(action, group, if (action in setOf("invite", "revoke")) member else "",
+                    credentials?.name.orEmpty(), credentials?.password.orEmpty())
+                client.status() to groups
             }
             SwingUtilities.invokeLater {
                 if (!closed) {
                     view.setBusy(false)
-                    result.onSuccess { (sent, snapshot) ->
-                        if (latest?.settings?.coordinatorUrl == snapshot.server) {
-                            view.showChat(snapshot)
-                            view.chatSent(sent.receipt.delivered, sent.receipt.online)
+                    result.onSuccess { (network, groups) ->
+                        accept(network)
+                        val preferred = when (action) {
+                            "create" -> groups.result.groups.firstOrNull { it.id !in previousGroups }?.id
+                            "join" -> group
+                            else -> null
                         }
-                    }.onFailure { view.chatFailed(it.message ?: messages.text("vpn.agentUnavailable")) }
+                        if (latest?.settings?.coordinatorUrl == groups.server) view.showGroups(groups, preferred)
+                    }
+                        .onFailure { view.showError(it.message ?: messages.text("vpn.agentUnavailable")) }
                 }
             }
         }
@@ -222,7 +223,6 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
         val sourceChanged = previous?.instanceId != snapshot.instanceId ||
             previous.settings.coordinatorUrl != coordinator || previous.settings.tlsCaFile != snapshot.settings.tlsCaFile
         if (sourceChanged) {
-            chatEpoch++
             view.clearGroups()
             requestedGroupsServer = ""
             automaticGroupsPending = ""
@@ -251,6 +251,6 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
     }
 
     override fun close() {
-        closed = true; client.close(); watchThread?.interrupt(); chatThread?.interrupt(); worldThread?.interrupt(); commands.shutdownNow()
+        closed = true; client.close(); watchThread?.interrupt(); worldThread?.interrupt(); commands.shutdownNow()
     }
 }
