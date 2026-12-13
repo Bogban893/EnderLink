@@ -35,6 +35,39 @@ class CoordinatorServiceTest {
     @TempDir lateinit var root: Path
 
     @Test
+    fun `password join grants membership and enrollment while wrong passwords and guesses fail`() {
+        val now = AtomicLong(1_000_000)
+        val issued = mutableListOf<String>()
+        CoordinatorService.open(now = now::get, groupsPath = root.resolve("groups.dat"),
+            policyPublisher = GroupPolicyPublisher {},
+            enrollmentProvider = EnrollmentProvider { issued += it; "tskey-auth-test" }).use { service ->
+            service.start()
+            val base = URI("http://127.0.0.1:${service.port}/")
+            val client = GroupClient(base)
+            IrohProfile.open(root.resolve("A")).use { a ->
+                IrohProfile.open(root.resolve("B")).use { b ->
+                    val group = client.create(a, "Friends", "secret").groups.single()
+                    assertFailsWith<IOException> { client.join(b, group.id, "wrong") }
+                    assertTrue(client.list(b).groups.isEmpty())
+                    assertFailsWith<IOException> { EnrollmentClient(base).requestKey(b) }
+                    assertTrue(issued.isEmpty())
+                    val joined = client.join(b, group.id, "secret")
+                    assertEquals(setOf(a.id), joined.allowedPeers)
+                    assertEquals("tskey-auth-test", EnrollmentClient(base).requestKey(b))
+                    client.revoke(a, group.id, b.id)
+                    assertFailsWith<IOException> { client.join(b, group.id, "secret") }
+                    assertTrue(client.list(b).groups.isEmpty())
+                    repeat(7) { assertFailsWith<IOException> { client.join(b, group.id, "wrong") } }
+                    assertTrue(assertFailsWith<IOException> { client.join(b, group.id, "secret") }.message.orEmpty().contains("429"))
+                    now.addAndGet(60_001)
+                    client.invite(a, group.id, b.id)
+                    assertTrue(client.join(b, group.id, "secret").groups.single().accepted)
+                }
+            }
+        }
+    }
+
+    @Test
     fun `health is a process check and group creation is rate limited per signed ID`() {
         val now = AtomicLong(1_000_000)
         CoordinatorService.open(now = now::get, groupsPath = root.resolve("groups.dat")).use { service ->

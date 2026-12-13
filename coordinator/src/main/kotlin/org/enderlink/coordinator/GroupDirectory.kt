@@ -27,9 +27,11 @@ data class GroupRecord(
     val ownerId: String,
     val members: Set<String>,
     val invited: Set<String>,
+    val passwordVerifier: String = "",
+    val blocked: Set<String> = emptySet(),
 )
 
-/** Serializes changes and commits a complete checksum-protected ELG1 snapshot atomically. */
+/** Reads ELG1 and commits checksum-protected ELG2 snapshots atomically, retaining memberships. */
 class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublisher? = null) : Closeable {
     private val file = path.toAbsolutePath().normalize()
     private val lockChannel: FileChannel
@@ -52,13 +54,14 @@ class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublish
         } catch (e: Exception) { lock.release(); lockChannel.close(); throw e }
     }
 
-    @Synchronized fun create(ownerId: String, name: String): GroupRecord {
+    @Synchronized fun create(ownerId: String, name: String, password: String = ""): GroupRecord {
         requireOpen()
         val owner = validId(ownerId)
         val title = validName(name)
         if (groups.size >= MAX_GROUPS || groupsFor(owner).size >= MAX_GROUPS_PER_ID)
             throw IOException("Достигнут предел числа групп")
-        val group = GroupRecord(UUID.randomUUID().toString(), title, owner, setOf(owner), emptySet())
+        val group = GroupRecord(UUID.randomUUID().toString(), title, owner, setOf(owner), emptySet(),
+            password.takeIf(String::isNotEmpty)?.let(NetworkPassword::create).orEmpty())
         change { it[group.id] = group }
         return group
     }
@@ -69,7 +72,22 @@ class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublish
         if (target in group.members || target in group.invited) return group
         if (group.members.size + group.invited.size >= MAX_GROUP_SIZE || groupsFor(target).size >= MAX_GROUPS_PER_ID)
             throw IOException("Достигнут предел участников или приглашений")
-        return replace(group.copy(invited = group.invited + target))
+        return replace(group.copy(invited = group.invited + target, blocked = group.blocked - target))
+    }
+
+    /** A password grants membership, then follows the same durable state and ACL publication as invitations. */
+    @Synchronized fun join(actorId: String, groupId: String, password: String): GroupRecord {
+        val actor = validId(actorId)
+        requireOpen()
+        val group = groups[groupId]
+        if (group == null || group.passwordVerifier.isEmpty() || !NetworkPassword.matches(password, group.passwordVerifier))
+            throw IOException("Неверный ID сети или пароль")
+        if (actor in group.blocked) throw IOException("Доступ отозван создателем сети; запросите приглашение")
+        if (actor in group.members) return group
+        if (groupsFor(actor).size >= MAX_GROUPS_PER_ID && actor !in group.invited ||
+            group.members.size + group.invited.size >= MAX_GROUP_SIZE && actor !in group.invited)
+            throw IOException("Достигнут предел участников или сетей")
+        return replace(group.copy(members = group.members + actor, invited = group.invited - actor))
     }
 
     @Synchronized fun accept(actorId: String, groupId: String): GroupRecord {
@@ -94,7 +112,10 @@ class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublish
         val target = validId(targetId)
         if (target == group.ownerId) throw IOException("Нельзя исключить создателя")
         if (target !in group.members && target !in group.invited) throw IOException("Участник не найден")
-        replace(group.copy(members = group.members - target, invited = group.invited - target), removesAccess = true)
+        if (group.passwordVerifier.isNotEmpty() && group.blocked.size >= MAX_GROUP_SIZE && target !in group.blocked)
+            throw IOException("Достигнут предел исключённых участников")
+        replace(group.copy(members = group.members - target, invited = group.invited - target,
+            blocked = if (group.passwordVerifier.isEmpty()) group.blocked else group.blocked + target), removesAccess = true)
     }
 
     @Synchronized fun delete(actorId: String, groupId: String) {
@@ -177,7 +198,8 @@ class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublish
         if (!MessageDigest.isEqual(digest, bytes.copyOfRange(bytes.size - 32, bytes.size)))
             throw IOException("Контрольная сумма файла групп не совпадает")
         return DataInputStream(ByteArrayInputStream(payload)).use { input ->
-            if (input.readInt() != MAGIC) throw IOException("Неподдерживаемый формат групп")
+            val magic = input.readInt()
+            if (magic != MAGIC && magic != LEGACY_MAGIC) throw IOException("Неподдерживаемый формат групп")
             val count = input.readInt()
             if (count !in 0..MAX_GROUPS) throw IOException("Некорректное число групп")
             val loaded = LinkedHashMap<String, GroupRecord>()
@@ -198,9 +220,12 @@ class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublish
                 }
                 val members = ids()
                 val invited = ids()
+                val verifier = if (magic == MAGIC) input.readUTF().also(NetworkPassword::validateVerifier) else ""
+                val blocked = if (magic == MAGIC) ids() else emptySet()
                 if (owner !in members || members.intersect(invited).isNotEmpty() ||
+                    blocked.intersect(members + invited).isNotEmpty() ||
                     members.size + invited.size > MAX_GROUP_SIZE ||
-                    loaded.put(id, GroupRecord(id, name, owner, members, invited)) != null)
+                    loaded.put(id, GroupRecord(id, name, owner, members, invited, verifier, blocked)) != null)
                     throw IOException("Некорректное членство группы")
             }
             if (input.available() != 0) throw IOException("Лишние данные в файле групп")
@@ -227,6 +252,9 @@ class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublish
                     output.writeShort(ids.size)
                     ids.sorted().forEach(output::writeUTF)
                 }
+                output.writeUTF(group.passwordVerifier)
+                output.writeShort(group.blocked.size)
+                group.blocked.sorted().forEach(output::writeUTF)
             }
         } }.toByteArray()
         if (payload.size + 32 > MAX_BYTES) throw IOException("Файл групп превышает предел")
@@ -261,7 +289,8 @@ class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublish
     }
 
     companion object {
-        private const val MAGIC = 0x454c4731 // ELG1
+        private const val LEGACY_MAGIC = 0x454c4731 // ELG1
+        private const val MAGIC = 0x454c4732 // ELG2 disk snapshot, independent of the wire protocol.
         private const val MAX_BYTES = 4 * 1024 * 1024
         private const val MAX_GROUPS = 10_000
         private const val MAX_GROUP_SIZE = 256

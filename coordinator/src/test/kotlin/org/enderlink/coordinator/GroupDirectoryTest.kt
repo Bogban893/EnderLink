@@ -16,6 +16,56 @@ class GroupDirectoryTest {
     private fun id(name: String): String = IrohProfile.open(root.resolve(name)).use { it.id }
 
     @Test
+    fun `password networks persist without plaintext and revoked members need an invitation`() {
+        val a = id("A"); val b = id("B"); val c = id("C")
+        val file = root.resolve("groups.dat")
+        lateinit var groupId: String
+        GroupDirectory(file).use { groups ->
+            groupId = groups.create(a, "Friends", "private-password").id
+            assertFailsWith<IOException> { groups.join(b, groupId, "wrong") }
+            assertTrue(groups.groupsFor(b).isEmpty())
+            groups.join(b, groupId, "private-password")
+            assertEquals(setOf(a), groups.allowedPeers(b))
+            groups.join(b, groupId, "private-password") // Retrying does not duplicate membership.
+            groups.leave(b, groupId)
+            groups.join(b, groupId, "private-password")
+            groups.revoke(a, groupId, b)
+            assertFailsWith<IOException> { groups.join(b, groupId, "private-password") }
+            val legacy = groups.create(a, "Invitation only")
+            assertFailsWith<IOException> { groups.join(c, legacy.id, "private-password") }
+        }
+        assertTrue(!Files.readAllBytes(file).toString(Charsets.UTF_8).contains("private-password"))
+        GroupDirectory(file).use { groups ->
+            assertFailsWith<IOException> { groups.join(b, groupId, "private-password") }
+            groups.join(c, groupId, "private-password")
+            groups.invite(a, groupId, b)
+            groups.accept(b, groupId)
+            assertEquals(setOf(a, c), groups.allowedPeers(b))
+        }
+    }
+
+    @Test
+    fun `ELG1 snapshot is read and upgraded retaining invitation-only membership`() {
+        val a = id("A"); val b = id("B")
+        val groupId = java.util.UUID.randomUUID().toString()
+        val payload = java.io.ByteArrayOutputStream().also { bytes -> java.io.DataOutputStream(bytes).use { out ->
+            out.writeInt(0x454c4731); out.writeInt(1)
+            out.writeUTF(groupId); out.writeUTF("Old network"); out.writeUTF(a)
+            out.writeShort(1); out.writeUTF(a)
+            out.writeShort(1); out.writeUTF(b)
+        } }.toByteArray()
+        val file = root.resolve("groups.dat")
+        Files.write(file, payload + java.security.MessageDigest.getInstance("SHA-256").digest(payload))
+        GroupDirectory(file).use { groups ->
+            assertEquals(setOf(b), groups.snapshot().single().invited)
+            assertFailsWith<IOException> { groups.join(b, groupId, "anything") }
+            groups.accept(b, groupId)
+        }
+        GroupDirectory(file).use { groups -> assertEquals(setOf(a), groups.allowedPeers(b)) }
+        assertEquals(0x454c4732, java.nio.ByteBuffer.wrap(Files.readAllBytes(file)).int)
+    }
+
+    @Test
     fun `only creator manages membership and shared groups determine allowed peers`() {
         val a = id("A"); val b = id("B"); val c = id("C")
         val file = root.resolve("server/groups.dat")

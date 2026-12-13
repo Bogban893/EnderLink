@@ -35,6 +35,8 @@ class CoordinatorService private constructor(
     private val records = ConcurrentHashMap<String, DiscoveryRecord>()
     private val enrollments = ConcurrentHashMap<String, MutableList<Long>>()
     private val groupCreations = ConcurrentHashMap<String, MutableList<Long>>()
+    private val groupJoins = ConcurrentHashMap<String, MutableList<Long>>()
+    private val passwordSlots = Semaphore(4)
     private val chat = GroupChatHub(now)
     private val chatSlots = Semaphore(512)
     private val workers = Executors.newCachedThreadPool { task ->
@@ -96,7 +98,13 @@ class CoordinatorService private constructor(
                     GroupRequest.Operation.LIST -> Unit
                     GroupRequest.Operation.CREATE -> {
                         reserveGroupCreation(request.signerId)
-                        groups.create(request.signerId, request.name)
+                        groups.create(request.signerId, request.name, request.password)
+                    }
+                    GroupRequest.Operation.JOIN -> {
+                        reserveGroupJoin(request.signerId)
+                        if (!passwordSlots.tryAcquire()) throw ServiceError(503, "Сеть занята; повторите вступление позже")
+                        try { groups.join(request.signerId, request.groupId, request.password) }
+                        finally { passwordSlots.release() }
                     }
                     GroupRequest.Operation.INVITE -> groups.invite(request.signerId, request.groupId, request.targetId)
                     GroupRequest.Operation.ACCEPT -> groups.accept(request.signerId, request.groupId)
@@ -202,6 +210,16 @@ class CoordinatorService private constructor(
             (groupCreations[id]?.size ?: 0) >= 10)
             throw ServiceError(429, "Слишком много новых групп; попробуйте позже")
         groupCreations.computeIfAbsent(id) { mutableListOf() }.add(current)
+    }
+
+    /** Bound password guesses and KDF work even if an attacker generates new signed identities. */
+    @Synchronized private fun reserveGroupJoin(id: String) {
+        val current = now()
+        groupJoins.values.forEach { times -> times.removeIf { it <= current - 60_000 } }
+        groupJoins.entries.removeIf { it.value.isEmpty() }
+        if (groupJoins.values.sumOf(MutableList<Long>::size) >= 120 || (groupJoins[id]?.size ?: 0) >= 10)
+            throw ServiceError(429, "Слишком много попыток вступления; повторите через минуту")
+        groupJoins.computeIfAbsent(id) { mutableListOf() }.add(current)
     }
 
     private fun handle(exchange: HttpExchange, action: () -> Unit) {

@@ -9,7 +9,7 @@ import java.io.DataOutputStream
 import java.io.IOException
 import java.util.UUID
 
-/** ELG2: authenticated group commands, independent of the legacy ELD1 presence protocol. */
+/** ELG2 invitation commands; ELG3 adds password-protected CREATE and JOIN. Results remain ELG2. */
 data class GroupRequest(
     val operation: Operation,
     val nonce: ByteArray,
@@ -17,8 +17,11 @@ data class GroupRequest(
     val groupId: String = "",
     val targetId: String = "",
     val name: String = "",
+    val password: String = "",
 ) {
-    enum class Operation { LIST, CREATE, INVITE, ACCEPT, LEAVE, REVOKE, DELETE }
+    enum class Operation { LIST, CREATE, INVITE, ACCEPT, LEAVE, REVOKE, DELETE, JOIN }
+
+    override fun toString() = "GroupRequest(operation=$operation, signerId=$signerId, groupId=$groupId)"
 }
 
 data class GroupView(
@@ -34,6 +37,7 @@ data class GroupResult(val groups: List<GroupView>, val allowedPeers: Set<String
 
 object GroupProtocol {
     private const val MAGIC = 0x454c4732 // ELG2; distinct from the ELG1 disk snapshot.
+    private const val PASSWORD_MAGIC = 0x454c4733 // ELG3
     const val MAX_REQUEST = 1024
     const val MAX_RESPONSE = 4 * 1024 * 1024
     private const val MAX_GROUPS = 128
@@ -42,24 +46,29 @@ object GroupProtocol {
     fun encode(request: GroupRequest): ByteArray {
         validate(request)
         return ByteArrayOutputStream().also { bytes -> DataOutputStream(bytes).use { out ->
-            out.writeInt(MAGIC)
+            val passwordRequest = request.password.isNotEmpty() || request.operation == GroupRequest.Operation.JOIN
+            out.writeInt(if (passwordRequest) PASSWORD_MAGIC else MAGIC)
             out.writeByte(request.operation.ordinal)
             out.write(request.nonce)
             out.writeUTF(request.signerId)
             out.writeUTF(request.groupId)
             out.writeUTF(request.targetId)
             out.writeUTF(request.name)
+            if (passwordRequest) out.writeUTF(request.password)
         } }.toByteArray().also { require(it.size <= MAX_REQUEST) }
     }
 
     fun decode(bytes: ByteArray): GroupRequest {
         if (bytes.size > MAX_REQUEST) throw IOException("Слишком большой запрос групп")
         return DataInputStream(ByteArrayInputStream(bytes)).use { input ->
-            if (input.readInt() != MAGIC) throw IOException("Неподдерживаемый протокол групп")
+            val magic = input.readInt()
+            if (magic != MAGIC && magic != PASSWORD_MAGIC) throw IOException("Неподдерживаемый протокол групп; обновите координатор и клиент")
             val operation = GroupRequest.Operation.entries.getOrNull(input.readUnsignedByte())
                 ?: throw IOException("Неизвестная операция групп")
             val nonce = ByteArray(32).also(input::readFully)
-            val request = GroupRequest(operation, nonce, input.readUTF(), input.readUTF(), input.readUTF(), input.readUTF())
+            if (magic == MAGIC && operation == GroupRequest.Operation.JOIN) throw IOException("Вступление по паролю требует ELG3")
+            val request = GroupRequest(operation, nonce, input.readUTF(), input.readUTF(), input.readUTF(), input.readUTF(),
+                if (magic == PASSWORD_MAGIC) input.readUTF() else "")
             if (input.available() != 0) throw IOException("Лишние данные запроса групп")
             validate(request)
             request
@@ -118,6 +127,11 @@ object GroupProtocol {
     private fun validate(request: GroupRequest) {
         if (request.nonce.size != 32) throw IOException("Неверный проверочный код")
         canonicalEnderLinkId(request.signerId)
+        if (request.password.isNotEmpty() && request.operation !in setOf(GroupRequest.Operation.CREATE, GroupRequest.Operation.JOIN))
+            throw IOException("Лишний пароль в запросе групп")
+        if (request.password.length > 128 || request.password.any(Char::isISOControl) ||
+            request.operation == GroupRequest.Operation.JOIN && request.password.isEmpty())
+            throw IOException("Пароль сети: от 1 до 128 символов без управляющих знаков")
         when (request.operation) {
             GroupRequest.Operation.LIST -> if (request.groupId.isNotEmpty() || request.targetId.isNotEmpty() || request.name.isNotEmpty())
                 throw IOException("Некорректный список групп")

@@ -20,7 +20,10 @@ class GroupClient(private val baseUri: URI, private val http: HttpClient = HttpC
     private val transport = CoordinatorHttp(baseUri, http)
 
     fun list(profile: IrohProfile): GroupResult = send(profile, GroupRequest.Operation.LIST)
-    fun create(profile: IrohProfile, name: String): GroupResult = send(profile, GroupRequest.Operation.CREATE, name = name)
+    fun create(profile: IrohProfile, name: String, password: String = ""): GroupResult =
+        send(profile, GroupRequest.Operation.CREATE, name = name, password = password)
+    fun join(profile: IrohProfile, groupId: String, password: String): GroupResult =
+        send(profile, GroupRequest.Operation.JOIN, groupId, password = password)
     fun invite(profile: IrohProfile, groupId: String, targetId: String): GroupResult =
         send(profile, GroupRequest.Operation.INVITE, groupId, targetId)
     fun accept(profile: IrohProfile, groupId: String): GroupResult = send(profile, GroupRequest.Operation.ACCEPT, groupId)
@@ -30,9 +33,9 @@ class GroupClient(private val baseUri: URI, private val http: HttpClient = HttpC
     fun delete(profile: IrohProfile, groupId: String): GroupResult = send(profile, GroupRequest.Operation.DELETE, groupId)
 
     private fun send(profile: IrohProfile, operation: GroupRequest.Operation, groupId: String = "",
-                     targetId: String = "", name: String = ""): GroupResult {
+                     targetId: String = "", name: String = "", password: String = ""): GroupResult {
         return execute(operation, groupId, targetId, name, GroupSigner { nonce, op, group, target, title ->
-            val payload = GroupProtocol.encode(GroupRequest(op, nonce, profile.id, group, target, title))
+            val payload = GroupProtocol.encode(GroupRequest(op, nonce, profile.id, group, target, title, password))
             SignedGroupRequest(profile.id, GroupProtocol.signed(payload, profile.signProof(payload)))
         }).second
     }
