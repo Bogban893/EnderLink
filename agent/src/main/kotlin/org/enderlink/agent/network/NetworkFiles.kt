@@ -83,3 +83,14 @@ internal fun writePrivateJson(path: Path, value: Any) {
         Files.move(temporary, path, ATOMIC_MOVE, REPLACE_EXISTING)
     } finally { Files.deleteIfExists(temporary) }
 }
+
+/** Atomic owner-only write for a short-lived enrollment key; never include contents in errors. */
+internal fun writePrivateText(path: Path, value: String): Path {
+    val temporary = Files.createTempFile(path.parent, ".network-key-", ".tmp")
+    try {
+        restrictAccess(temporary)
+        Files.writeString(temporary, value)
+        Files.move(temporary, path, ATOMIC_MOVE, REPLACE_EXISTING)
+        return path
+    } finally { Files.deleteIfExists(temporary) }
+}

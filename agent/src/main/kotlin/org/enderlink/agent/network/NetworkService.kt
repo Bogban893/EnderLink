@@ -1,11 +1,19 @@
 package org.enderlink.agent.network
 
+import org.enderlink.network.groups.EnrollmentClient
+import org.enderlink.network.groups.GroupRequest
+import org.enderlink.network.groups.GroupChatSigner
+import org.enderlink.network.groups.CoordinatorTls
+import org.enderlink.network.iroh.IrohProfile
+import org.enderlink.network.iroh.canonicalEnderLinkId
 import java.io.Closeable
 import java.io.IOException
+import java.net.URI
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -20,9 +28,12 @@ data class NetworkSnapshot(
     val instanceId: String,
     val lastProbe: NetworkProbeSnapshot? = null,
     val routes: List<NetworkPeerRoute> = emptyList(),
+    val peerIdentities: List<NetworkPeerIdentity> = emptyList(),
+    val lanDiscoveryError: String = "",
 )
 
 data class NetworkPeerRoute(val ipv4: String, val route: String)
+data class NetworkPeerIdentity(val id: String, val ipv4: String, val online: Boolean? = null)
 
 /** Owns exactly one helper. Observers do not own its lifetime. All I/O is blocking. */
 class NetworkService private constructor(
@@ -32,24 +43,38 @@ class NetworkService private constructor(
     private val stopConfirmationMillis: Long,
     private val probeLauncher: (Path, String) -> Process,
     private val recoveryDelaysMillis: LongArray,
+    private val enroll: (String, String) -> String,
+    private val groups: NetworkGroups = NetworkGroups(),
 ) : Closeable {
     constructor(directory: Path, defaultServer: String = NetworkDefaults.server(),
                 launcher: (NetworkLaunch) -> Process = NetworkHelperLauncher()::start)
-        : this(directory, defaultServer, launcher, 20_000, NetworkProbe::start, longArrayOf(5_000, 15_000, 45_000))
+        : this(directory, defaultServer, launcher, 20_000, NetworkProbe::start, longArrayOf(5_000, 15_000, 45_000), ::requestEnrollment)
 
     internal constructor(directory: Path, defaultServer: String, stopConfirmationMillis: Long,
                          launcher: (NetworkLaunch) -> Process)
-        : this(directory, defaultServer, launcher, stopConfirmationMillis, NetworkProbe::start, longArrayOf(5_000, 15_000, 45_000))
+        : this(directory, defaultServer, launcher, stopConfirmationMillis, NetworkProbe::start, longArrayOf(5_000, 15_000, 45_000), ::requestEnrollment)
 
     internal constructor(directory: Path, defaultServer: String, launcher: (NetworkLaunch) -> Process,
                          probeLauncher: (Path, String) -> Process)
-        : this(directory, defaultServer, launcher, 20_000, probeLauncher, longArrayOf(5_000, 15_000, 45_000))
+        : this(directory, defaultServer, launcher, 20_000, probeLauncher, longArrayOf(5_000, 15_000, 45_000), ::requestEnrollment)
 
     internal constructor(directory: Path, defaultServer: String, launcher: (NetworkLaunch) -> Process,
                          recoveryDelaysMillis: LongArray)
-        : this(directory, defaultServer, launcher, 20_000, NetworkProbe::start, recoveryDelaysMillis)
+        : this(directory, defaultServer, launcher, 20_000, NetworkProbe::start, recoveryDelaysMillis, ::requestEnrollment)
+
+    internal constructor(directory: Path, defaultServer: String, launcher: (NetworkLaunch) -> Process,
+                         enroll: (String) -> String)
+        : this(directory, defaultServer, launcher, 20_000, NetworkProbe::start, longArrayOf(5_000, 15_000, 45_000),
+            { url, _ -> enroll(url) })
+
+    internal constructor(directory: Path, defaultServer: String, launcher: (NetworkLaunch) -> Process,
+                         groups: NetworkGroups)
+        : this(directory, defaultServer, launcher, 20_000, NetworkProbe::start, longArrayOf(5_000, 15_000, 45_000), ::requestEnrollment, groups)
 
     private val mutex = Object()
+    private val chat = NetworkChatService(GroupChatSigner { nonce, operation, groupId, text, acknowledged ->
+        groups.signChat(nonce, operation, groupId, text, acknowledged)
+    }, { groups.ownId() })
     private val store: NetworkSettingsStore
     private val monitor = Executors.newSingleThreadScheduledExecutor { runnable -> Thread(runnable, "enderlink-network-owner").apply { isDaemon = true } }
     private var sequence = 0L
@@ -62,22 +87,28 @@ class NetworkService private constructor(
     private var probeProcess: Process? = null
     private var lastProbe: NetworkProbeSnapshot? = null
     private var routes: List<NetworkPeerRoute> = emptyList()
+    private var peerIdentities: List<NetworkPeerIdentity> = emptyList()
+    private var lanBridge: LanWorldBridge? = null
+    private var lanDiscoveryError = ""
     private var recoveryAttempts = 0
     private var retryAtNanos = 0L
     private val instanceId = java.util.UUID.randomUUID().toString()
 
-    private class Running(val directory: Path, val process: Process, val started: Long = System.nanoTime()) {
+    private class Running(val directory: Path, val process: Process, val autoKey: Path? = null,
+                          val enrollmentMarker: Path? = null, val started: Long = System.nanoTime()) {
         var lastEvent = ""
         var stopping = false
         var stoppingAt = 0L
         var stopRequestFailed = false
         var readySince = 0L
         var intentionalStop = false
+        var enrollmentHandled = false
     }
 
     init {
         privateDirectory(directory)
         store = NetworkSettingsStore(directory, defaultServer)
+        chat.selectServer(store.current().coordinatorUrl, store.current().tlsCaFile)
         monitor.scheduleWithFixedDelay({
             try { synchronized(mutex) { poll() } }
             catch (_: Exception) { synchronized(mutex) { fail("Не удалось прочитать состояние помощника") } }
@@ -85,7 +116,29 @@ class NetworkService private constructor(
     }
 
     fun snapshot(): NetworkSnapshot = synchronized(mutex) { snapshotLocked() }
-    private fun snapshotLocked() = NetworkSnapshot(sequence, state, ip, peers, error, store.current(), running != null, instanceId, lastProbe, routes)
+
+    fun chatSnapshot(): NetworkChatSnapshot = chat.snapshot()
+    fun chatWatch(after: Long): NetworkChatSnapshot = chat.watch(after)
+    fun chatSend(groupId: String, text: String): NetworkChatSendResult = chat.send(groupId, text)
+
+    internal fun worldOwnId(): String = groups.ownId()
+    internal fun worldSign(payload: ByteArray): ByteArray = groups.signWorld(payload)
+    internal fun worldAllows(peerId: String): Boolean {
+        val settings = synchronized(mutex) { store.current() }
+        if (settings.coordinatorUrl.isBlank()) return false
+        return groups.execute(settings.coordinatorUrl, settings.tlsCaFile, GroupRequest.Operation.LIST, "", "", "")
+            .result.allowedPeers.contains(peerId)
+    }
+
+    fun groups(operation: GroupRequest.Operation, groupId: String = "", targetId: String = "",
+               name: String = ""): NetworkGroupsSnapshot {
+        val settings = synchronized(mutex) {
+            if (closed) throw IOException("Агент остановлен")
+            store.current()
+        }
+        return groups.execute(settings.coordinatorUrl, settings.tlsCaFile, operation, groupId, targetId, name)
+    }
+    private fun snapshotLocked() = NetworkSnapshot(sequence, state, ip, peers, error, store.current(), running != null, instanceId, lastProbe, routes, peerIdentities, lanDiscoveryError)
     private fun changed() { sequence++; mutex.notifyAll() }
 
     fun watch(after: Long, timeoutMillis: Long = 8000): NetworkSnapshot = synchronized(mutex) {
@@ -102,6 +155,7 @@ class NetworkService private constructor(
         requireIdle()
         retryAtNanos = 0L; recoveryAttempts = 0
         store.select(useDefault, address)
+        chat.selectServer(store.current().coordinatorUrl, store.current().tlsCaFile)
         state = "DISCONNECTED"; error = ""; changed()
         snapshotLocked()
     }
@@ -110,6 +164,7 @@ class NetworkService private constructor(
         requireIdle()
         retryAtNanos = 0L; recoveryAttempts = 0
         store.configure(settings)
+        chat.selectServer(store.current().coordinatorUrl, store.current().tlsCaFile)
         changed()
         snapshotLocked()
     }
@@ -118,6 +173,7 @@ class NetworkService private constructor(
         requireIdle()
         retryAtNanos = 0L; recoveryAttempts = 0
         store.importConfig(path.toAbsolutePath().normalize())
+        chat.selectServer(store.current().coordinatorUrl, store.current().tlsCaFile)
         state = "DISCONNECTED"; error = ""; changed()
         snapshotLocked()
     }
@@ -125,6 +181,11 @@ class NetworkService private constructor(
     private fun requireIdle() {
         if (closed) throw IOException("Агент остановлен")
         if (running != null) throw IOException("Сначала отключитесь от текущей сети")
+    }
+
+    private fun enrollmentMarker(server: String): Path {
+        val hash = MessageDigest.getInstance("SHA-256").digest(server.toByteArray()).joinToString("") { "%02x".format(it) }
+        return privateDirectory(directory.resolve("enrollments")).resolve("$hash.json")
     }
 
     fun connect(): NetworkSnapshot = synchronized(mutex) {
@@ -144,23 +205,38 @@ class NetworkService private constructor(
             Files.exists(stateDir.resolve("world/level.dat"))) throw IOException("Каталог регистрации VPN должен быть отдельным от мира")
         val runs = privateDirectory(directory.resolve("runs"))
         ensureNoPreviousHelper(runs)
+        val marker = enrollmentMarker(settings.selectedServer)
+        val needsEnrollment = settings.coordinatorUrl.isNotBlank() && settings.authKeyFile.isBlank() &&
+            (!Files.isRegularFile(marker, NOFOLLOW_LINKS) ||
+                !Files.isRegularFile(stateDir.resolve("tailscaled.state"), NOFOLLOW_LINKS))
+        val key = if (needsEnrollment) groups.withProfileLock { enroll(settings.coordinatorUrl, settings.tlsCaFile) } else null
         val runDir = privateDirectory(Files.createTempDirectory(runs, "session-"))
         val config = runDir.resolve("config.json")
-        writePrivateJson(config, mapOf("control_url" to settings.selectedServer, "hostname" to settings.hostname,
-            "adapter" to "EnderLink", "ipv4_prefix" to settings.ipv4Prefix, "state_directory" to settings.stateDirectory,
-            "auth_key_file" to settings.authKeyFile, "tls_ca_file" to settings.tlsCaFile, "connect_timeout_seconds" to 60))
-        Files.writeString(runDir.resolve("lease"), "1")
-        error = ""; ip = ""; peers = 0; routes = emptyList(); state = "CONNECTING"; changed()
+        var autoKey: Path? = null
         try {
+            autoKey = key?.let { writePrivateText(runDir.resolve("enroll.key"), it) }
+            writePrivateJson(config, mapOf("control_url" to settings.selectedServer, "hostname" to settings.hostname,
+                "adapter" to "EnderLink", "ipv4_prefix" to settings.ipv4Prefix, "state_directory" to settings.stateDirectory,
+                "auth_key_file" to (autoKey?.toString() ?: settings.authKeyFile),
+                "tls_ca_file" to settings.tlsCaFile, "connect_timeout_seconds" to 60))
+            Files.writeString(runDir.resolve("lease"), "1")
+            error = ""; ip = ""; peers = 0; routes = emptyList(); peerIdentities = emptyList(); state = "CONNECTING"; changed()
             val process = launcher(NetworkLaunch(executable, config, runDir))
-            running = Running(runDir, process)
+            running = Running(runDir, process, autoKey, if (needsEnrollment) marker else null)
             try {
                 writePrivateJson(runDir.resolve("owner.json"), mapOf("pid" to process.pid(),
                     "started" to (process.info().startInstant().orElse(null)?.toEpochMilli() ?: 0L)))
             } catch (_: Exception) { fail("Не удалось записать состояние сетевого помощника") }
         } catch (_: Exception) {
-            if (running == null) runCatching { Files.deleteIfExists(runDir.resolve("lease")) }
-            state = "ERROR"; error = "Не удалось запустить помощник. Проверьте его путь и разрешение на повышение прав (UAC/polkit)"; changed()
+            var cleanupFailed = false
+            if (running == null) {
+                autoKey?.let { try { Files.deleteIfExists(it) } catch (_: IOException) { cleanupFailed = true } }
+                try { Files.deleteIfExists(runDir.resolve("lease")) } catch (_: IOException) { cleanupFailed = true }
+            }
+            state = "ERROR"
+            error = if (cleanupFailed) "Не удалось очистить временный ключ или lease в $runDir"
+                else "Не удалось подготовить или запустить помощник. Проверьте путь и повышение прав (UAC/polkit)"
+            changed()
         }
         return snapshotLocked()
     }
@@ -170,6 +246,7 @@ class NetworkService private constructor(
         probeProcess?.destroyForcibly()
         lastProbe = null
         routes = emptyList()
+        peerIdentities = emptyList()
         running?.let { it.intentionalStop = true; requestStop(it) } ?: run { state = "DISCONNECTED"; error = ""; changed() }
         snapshotLocked()
     }
@@ -218,12 +295,15 @@ class NetworkService private constructor(
                 if (Files.isRegularFile(lease, NOFOLLOW_LINKS) &&
                     System.currentTimeMillis() - Files.getLastModifiedTime(lease, NOFOLLOW_LINKS).toMillis() <= 22_000)
                     throw IOException("Ожидается истечение lease предыдущего сетевого помощника")
+                // A crashed agent cannot remove a key from its old run directory.
+                Files.deleteIfExists(session.resolve("enroll.key"))
             }
         }
     }
 
     private fun requestStop(run: Running) {
         if (run.stopping) return
+        stopLanBridge()
         Files.writeString(run.directory.resolve("stop"), "1")
         run.stopping = true; run.stoppingAt = System.nanoTime()
         state = "DISCONNECTING"; changed()
@@ -233,6 +313,8 @@ class NetworkService private constructor(
         val run = running
         var reason = message
         routes = emptyList()
+        peerIdentities = emptyList()
+        stopLanBridge()
         if (run?.stopRequestFailed == true)
             reason += ". Не удалось запросить остановку; ожидается истечение lease"
         if (run != null && !run.stopping) {
@@ -280,8 +362,37 @@ class NetworkService private constructor(
                             ip = address
                             peers = event.number("peer_count").takeIf { it in 0..100000 }?.toInt() ?: throw IOException("Invalid peer count")
                             routes = readRoutes(event, store.current().ipv4Prefix)
+                            peerIdentities = readPeerIdentities(event, store.current().ipv4Prefix)
+                            var bridgeInspectionFailed = false
+                            val bridgeNeedsRestart = try { lanBridge?.needsRestart() == true }
+                                catch (e: Exception) {
+                                    bridgeInspectionFailed = true
+                                    lanDiscoveryError = e.message?.take(300) ?: "Не удалось проверить LAN-интерфейсы"
+                                    false
+                                }
+                            if (bridgeNeedsRestart) stopLanBridge()
+                            if (lanBridge == null) {
+                                try {
+                                    lanBridge = LanWorldBridge(java.net.InetAddress.getByName(address))
+                                    lanDiscoveryError = ""
+                                } catch (e: Exception) {
+                                    lanDiscoveryError = e.message?.take(300) ?: "Не удалось запустить LAN-обнаружение"
+                                }
+                            }
+                            lanBridge?.updatePeers(peerIdentities)
+                            if (lanBridge != null && !bridgeInspectionFailed) lanDiscoveryError = lanBridge?.lastError.orEmpty()
                             if (run.readySince == 0L) run.readySince = System.nanoTime()
                             state = "READY"; changed()
+                            if (!run.enrollmentHandled && run.autoKey != null) {
+                                run.enrollmentHandled = true
+                                try {
+                                    writePrivateJson(run.enrollmentMarker!!, mapOf("server" to store.current().selectedServer))
+                                    Files.deleteIfExists(run.autoKey)
+                                } catch (_: IOException) {
+                                    error = "Сеть подключена, но не удалось очистить временный ключ регистрации"
+                                    changed()
+                                }
+                            }
                         }
                         "error" -> fail(event.string("message").take(1000).ifBlank { "Ошибка сетевого помощника" })
                         "stopped" -> if (!run.stopping) fail("Помощник остановился без команды отключения")
@@ -297,11 +408,16 @@ class NetworkService private constructor(
             val recover = !run.intentionalStop && store.current().autoConnect &&
                 (run.readySince != 0L || recoveryAttempts > 0)
             probeProcess?.destroyForcibly(); lastProbe = null
-            running = null; ip = ""; peers = 0; routes = emptyList()
+            stopLanBridge()
+            running = null; ip = ""; peers = 0; routes = emptyList(); peerIdentities = emptyList()
             // A confirmed process exit permits immediate reconnection. After an
             // agent crash, the persisted lease and owner protect the next agent.
             try { Files.deleteIfExists(run.directory.resolve("lease")) }
             catch (_: IOException) { error = "Не удалось очистить lease завершённого помощника" }
+            run.autoKey?.let { key ->
+                try { Files.deleteIfExists(key) }
+                catch (_: IOException) { error = "Не удалось удалить временный ключ регистрации" }
+            }
             if (run.stopping && exit == 0 && error.isBlank()) state = "DISCONNECTED"
             else { state = "ERROR"; if (error.isBlank()) error = "Помощник завершился (код $exit). Проверьте версию EXE, права, сервер и ключ регистрации" }
             if (recover) scheduleRecovery()
@@ -321,6 +437,13 @@ class NetworkService private constructor(
         changed()
     }
 
+    private fun stopLanBridge() {
+        val old = lanBridge
+        lanBridge = null
+        lanDiscoveryError = ""
+        runCatching { old?.close() }
+    }
+
     override fun close() {
         synchronized(mutex) { if (closed) return }
         var failure: Exception? = null
@@ -337,6 +460,10 @@ class NetworkService private constructor(
             synchronized(mutex) { closed = true; changed() }
             // Stopping the lease is essential if the stop request could not be written.
             monitor.shutdownNow()
+            try { chat.close() } catch (e: Exception) {
+                val previous = failure
+                if (previous == null) failure = e else previous.addSuppressed(e)
+            }
         }
         try {
             if (!monitor.awaitTermination(2, TimeUnit.SECONDS)) {
@@ -356,6 +483,14 @@ class NetworkService private constructor(
     }
 
     companion object {
+        private fun requestEnrollment(url: String, caFile: String): String = try {
+            CoordinatorTls.client(caFile).use { http ->
+                IrohProfile.open().use { profile -> EnrollmentClient(URI(url), http).requestKey(profile) }
+            }
+        } catch (error: IllegalArgumentException) {
+            throw IOException(error.message ?: "Некорректный профиль EnderLink", error)
+        }
+
         private fun readRoutes(event: com.google.gson.JsonObject, prefix: String): List<NetworkPeerRoute> {
             val value = event.get("routes") ?: return emptyList() // Older helper versions omit routes.
             if (!value.isJsonArray || value.asJsonArray.size() > 32) throw IOException("Invalid helper routes")
@@ -370,6 +505,26 @@ class NetworkService private constructor(
             }
             if (routes.map(NetworkPeerRoute::ipv4).toSet().size != routes.size) throw IOException("Duplicate helper route")
             return routes
+        }
+
+        private fun readPeerIdentities(event: com.google.gson.JsonObject, prefix: String): List<NetworkPeerIdentity> {
+            val value = event.get("peer_identities") ?: return emptyList() // Older helper versions omit identities.
+            if (!value.isJsonArray || value.asJsonArray.size() > 32) throw IOException("Invalid helper peer identities")
+            val identities = value.asJsonArray.map { item ->
+                if (!item.isJsonObject) throw IOException("Invalid helper peer identity")
+                val peer = item.asJsonObject
+                val id = canonicalEnderLinkId(peer.string("id"))
+                val ipv4 = peer.string("ipv4")
+                NetworkProbe.validate("$ipv4:1", prefix)
+                val online = peer.get("online")?.let {
+                    if (!it.isJsonPrimitive || !it.asJsonPrimitive.isBoolean) throw IOException("Invalid helper peer presence")
+                    it.asBoolean
+                }
+                NetworkPeerIdentity(id, ipv4, online)
+            }
+            if (identities.map(NetworkPeerIdentity::ipv4).toSet().size != identities.size)
+                throw IOException("Duplicate helper peer identity")
+            return identities
         }
 
         private fun validVirtualIP(ip: String): Boolean {

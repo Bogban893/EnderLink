@@ -2,6 +2,8 @@ package org.enderlink.agent.network
 
 import org.enderlink.agent.FakeNetworkHelper
 import org.enderlink.agent.FakeNetworkProbe
+import org.enderlink.coordinator.CoordinatorService
+import org.enderlink.network.iroh.IrohProfile
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
 import java.io.DataOutputStream
@@ -22,11 +24,103 @@ class NetworkAgentTest {
     @TempDir lateinit var root: Path
 
     @Test
+    fun `automatic connection waits for accepted group then starts after creation`() {
+        CoordinatorService.open(groupsPath = root.resolve("groups.db")).use { coordinator ->
+            coordinator.start()
+            val directory = root.resolve("auto-agent")
+            val key = root.resolve("existing-enrollment.key")
+            Files.writeString(key, "test-key")
+            val starts = AtomicInteger()
+            val service = NetworkService(directory, "https://server.example", { request ->
+                starts.incrementAndGet()
+                fake(request, "normal")
+            }, NetworkGroups(root.resolve("auto-profile")))
+            service.configure(service.snapshot().settings.copy(coordinatorUrl = "http://127.0.0.1:${coordinator.port}",
+                helperExecutable = fakeExecutable().toString(), authKeyFile = key.toString(), autoConnect = true))
+            NetworkAgentServer(directory) { service }.use { server ->
+                val thread = Thread(server::serve).apply { start() }
+                try {
+                    NetworkAgentClient(directory).use { client ->
+                        Thread.sleep(250)
+                        assertEquals("DISCONNECTED", client.status().state)
+                        assertEquals(0, starts.get())
+                        client.groups("create", name = "Friends")
+                        assertEquals("READY", await(client) { it.state == "READY" }.state)
+                        assertEquals(1, starts.get())
+                    }
+                } finally { server.close(); thread.join(2000) }
+            }
+        }
+    }
+
+    @Test
+    fun `two local API clients manage signed membership through one coordinator`() {
+        CoordinatorService.open(groupsPath = root.resolve("groups.db")).use { coordinator ->
+            coordinator.start()
+            val url = "http://127.0.0.1:${coordinator.port}"
+            val firstDir = root.resolve("first-agent")
+            val secondDir = root.resolve("second-agent")
+            val noHelper: (NetworkLaunch) -> Process = { throw IOException("Helper must not start for groups") }
+            val firstService = NetworkService(firstDir, "https://server.example", noHelper,
+                NetworkGroups(root.resolve("first-profile")))
+            val secondService = NetworkService(secondDir, "https://server.example", noHelper,
+                NetworkGroups(root.resolve("second-profile")))
+            NetworkAgentServer(firstDir) { firstService }.use { firstServer ->
+                NetworkAgentServer(secondDir) { secondService }.use { secondServer ->
+                    val firstThread = Thread(firstServer::serve).apply { start() }
+                    val secondThread = Thread(secondServer::serve).apply { start() }
+                    try {
+                        NetworkAgentClient(firstDir).use { first ->
+                            NetworkAgentClient(secondDir).use { second ->
+                                first.configure(first.status().settings.copy(coordinatorUrl = url))
+                                second.configure(second.status().settings.copy(coordinatorUrl = url))
+                                val created = first.groups("create", name = "Friends")
+                                val groupId = created.result.groups.single().id
+                                val friendId = second.groups("list").ownId
+                                first.groups("invite", groupId, friendId)
+                                assertFalse(second.groups("list").result.groups.single().accepted)
+                                second.groups("accept", groupId)
+                                assertContains(first.groups("list").result.allowedPeers, friendId)
+                                second.chatStatus() // Start one background receiver for all local clients.
+                                var delivered: NetworkChatSendResult? = null
+                                repeat(30) {
+                                    if (delivered == null) {
+                                        delivered = try { first.chatSend(groupId, "hello from agent") }
+                                            catch (error: IOException) {
+                                                if (!error.message.orEmpty().contains("Нет активных получателей")) throw error
+                                                Thread.sleep(100)
+                                                null
+                                            }
+                                    }
+                                }
+                                assertEquals(1, delivered?.receipt?.delivered)
+                                NetworkAgentClient(secondDir).use { otherView ->
+                                    assertEquals("hello from agent", otherView.chatStatus().messages.single().text)
+                                }
+                                first.groups("revoke", groupId, friendId)
+                                assertTrue(second.groups("list").result.groups.isEmpty())
+                                assertFailsWith<IOException> { second.groups("invite", groupId, created.ownId) }
+                            }
+                        }
+                    } finally {
+                        firstServer.close(); secondServer.close()
+                        firstThread.join(2000); secondThread.join(2000)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun `server addresses are canonical HTTPS endpoints without credentials or paths`() {
         assertEquals("https://example.com", normalizeNetworkServer(" EXAMPLE.com:443/ "))
         assertEquals("https://192.168.1.83:8443", normalizeNetworkServer("192.168.1.83:8443"))
         for (invalid in listOf("", "http://example.com", "https://user:secret@example.com", "https://example.com/key", "example.com?token=secret", "example.com:0", "example.com:65536"))
             assertFailsWith<IOException>(invalid) { normalizeNetworkServer(invalid) }
+        assertEquals("https://coordinator.example", normalizeCoordinatorUrl("COORDINATOR.example:443"))
+        assertEquals("http://127.0.0.1:28770", normalizeCoordinatorUrl("http://127.0.0.1:28770"))
+        for (invalid in listOf("http://example.com", "https://user@example.com", "https://example.com/path"))
+            assertFailsWith<IOException>(invalid) { normalizeCoordinatorUrl(invalid) }
     }
 
     @Test
@@ -37,14 +131,16 @@ class NetworkAgentTest {
         val first = store.current()
         Files.createDirectories(Path.of(first.stateDirectory))
         Files.writeString(Path.of(first.stateDirectory).resolve("identity"), "first-identity")
-        store.configure(first.copy(hostname = "first-pc"))
+        store.configure(first.copy(hostname = "first-pc", coordinatorUrl = "https://coord.first.example"))
         store.select(false, "second.example")
         val second = store.current()
         assertNotEquals(first.stateDirectory, second.stateDirectory)
         assertEquals("", second.authKeyFile)
+        assertEquals("", second.coordinatorUrl)
         store.configure(second.copy(hostname = "second-pc"))
         store.select(false, "https://first.example/")
         assertEquals("first-pc", store.current().hostname)
+        assertEquals("https://coord.first.example", store.current().coordinatorUrl)
         assertEquals(first.stateDirectory, store.current().stateDirectory)
         assertEquals("first-identity", Files.readString(Path.of(first.stateDirectory).resolve("identity")))
         store.select(true, "")
@@ -85,6 +181,60 @@ class NetworkAgentTest {
         assertFailsWith<IOException> { store.select(false, "other.example") }
         assertEquals(original, store.current())
         assertEquals("keep", Files.readString(directory.resolve("settings.json/keep")))
+    }
+
+    @Test
+    fun `first connect enrolls once and removes the temporary key after readiness`() {
+        val directory = root.resolve("auto-enroll")
+        val calls = AtomicInteger()
+        val launchFailure = AtomicReference<Throwable>()
+        var temporaryKey: Path? = null
+        NetworkService(directory, "https://server.example", { launch ->
+            try {
+                val config = readPrivateJson(launch.config, 8192)
+                val key = config.string("auth_key_file")
+                if (key.isNotBlank()) {
+                    val keyPath = Path.of(key)
+                    temporaryKey = keyPath
+                    assertEquals("tskey-auth-local-test", Files.readString(keyPath))
+                } else assertEquals(1, calls.get())
+                val state = Path.of(config.string("state_directory"))
+                Files.writeString(state.resolve("tailscaled.state"), "registered")
+                fake(launch, "normal")
+            } catch (error: Throwable) { launchFailure.set(error); throw error }
+        }, { url ->
+            assertEquals("http://127.0.0.1:28770", url)
+            calls.incrementAndGet()
+            "tskey-auth-local-test"
+        }).use { service ->
+            val initial = service.snapshot().settings
+            service.configure(initial.copy(helperExecutable = fakeExecutable().toString(),
+                coordinatorUrl = "http://127.0.0.1:28770"))
+            service.connect()
+            launchFailure.get()?.let { throw it }
+            await(service) { it.state == "READY" && temporaryKey?.let { key -> !Files.exists(key) } == true }
+            assertEquals(1, calls.get())
+            service.disconnect()
+            await(service) { it.state == "DISCONNECTED" && !it.active }
+            service.connect()
+            await(service) { it.state == "READY" }
+            assertEquals(1, calls.get())
+        }
+    }
+
+    @Test
+    fun `failed enrollment does not start helper or create a key file`() {
+        val directory = root.resolve("enroll-failure")
+        val starts = AtomicInteger()
+        NetworkService(directory, "https://server.example", { launch ->
+            starts.incrementAndGet(); fake(launch, "normal")
+        }, { throw IOException("Invitation not accepted") }).use { service ->
+            service.configure(service.snapshot().settings.copy(helperExecutable = fakeExecutable().toString(),
+                coordinatorUrl = "http://127.0.0.1:28770"))
+            assertContains(assertFailsWith<IOException> { service.connect() }.message.orEmpty(), "Invitation")
+            assertEquals(0, starts.get())
+            assertEquals("DISCONNECTED", service.snapshot().state)
+        }
     }
 
     @Test
@@ -167,18 +317,21 @@ class NetworkAgentTest {
     @Test
     fun `shared agent reports observed peer route and rejects unknown route types`() {
         val directory = root.resolve("agent")
-        val service = NetworkService(directory, "https://server.example") { fake(it, "routes") }
+        val peerId = IrohProfile.open(root.resolve("peer-profile")).use { it.id }
+        val service = NetworkService(directory, "https://server.example") { fake(it, "routes:$peerId") }
         NetworkAgentServer(directory) { service }.use { server ->
             val serving = Thread(server::serve).apply { start() }
             try {
                 NetworkAgentClient(directory).use { client ->
                     configureFake(client)
                     client.connect()
-                    val routed = await(client) { it.routes.isNotEmpty() }
+                    val routed = await(client) { it.peerIdentities.isNotEmpty() }
                     assertEquals(listOf(NetworkPeerRoute("100.120.0.2", "DIRECT")), routed.routes)
+                    assertEquals(listOf(NetworkPeerIdentity(peerId, "100.120.0.2", true)), routed.peerIdentities)
                     assertEquals(routed.routes, client.status().routes)
                     client.disconnect()
                     assertTrue(client.status().routes.isEmpty())
+                    assertTrue(client.status().peerIdentities.isEmpty())
                 }
             } finally { server.close(); serving.join(3000); assertFalse(serving.isAlive) }
         }
@@ -190,6 +343,13 @@ class NetworkAgentTest {
             val failed = await(bad) { it.state == "ERROR" }
             assertTrue(failed.routes.isEmpty())
             assertContains(failed.error, "состояние помощника")
+        }
+        val badIdentityDirectory = root.resolve("bad-identity-agent")
+        NetworkService(badIdentityDirectory, "https://server.example", { fake(it, "invalid-identity") }).use { bad ->
+            bad.configure(bad.snapshot().settings.copy(helperExecutable = fakeExecutable().toString()))
+            bad.connect()
+            val failed = await(bad) { it.state == "ERROR" }
+            assertTrue(failed.peerIdentities.isEmpty())
         }
     }
 
@@ -431,6 +591,8 @@ class NetworkAgentTest {
         val directory = root.resolve("agent")
         val oldRun = Files.createDirectories(directory.resolve("runs/session-before-owner-record"))
         Files.writeString(oldRun.resolve("lease"), "1")
+        val abandonedKey = oldRun.resolve("enroll.key")
+        Files.writeString(abandonedKey, "old-key")
         val starts = AtomicInteger()
         NetworkService(directory, "https://server.example", { request ->
             starts.incrementAndGet(); fake(request, "normal")
@@ -438,10 +600,12 @@ class NetworkAgentTest {
             service.configure(service.snapshot().settings.copy(helperExecutable = fakeExecutable().toString()))
             assertContains(assertFailsWith<IOException> { service.connect() }.message.orEmpty(), "lease")
             assertEquals(0, starts.get())
+            assertTrue(Files.exists(abandonedKey))
             Files.setLastModifiedTime(oldRun.resolve("lease"), FileTime.fromMillis(System.currentTimeMillis() - 30_000))
             service.connect()
             assertEquals("READY", await(service) { it.state == "READY" }.state)
             assertEquals(1, starts.get())
+            assertFalse(Files.exists(abandonedKey))
         }
     }
 

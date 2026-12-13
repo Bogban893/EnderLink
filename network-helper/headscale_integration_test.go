@@ -124,17 +124,27 @@ func TestHeadscaleCompatibility(t *testing.T) {
 		return nil
 	}
 	process := start()
-	var user struct {
-		ID json.Number `json:"id"`
-	}
-	if err := json.Unmarshal(runCLI("users", "create", "prototype", "--output", "json"), &user); err != nil {
-		t.Fatal("cannot decode created user:", err)
-	}
-	if user.ID == "" {
-		t.Fatal("Headscale returned an empty user ID")
-	}
-	enroll := func() string {
+	users := [3]string{"el-" + strings.Repeat("a", 52), "el-" + strings.Repeat("b", 52), "el-" + strings.Repeat("c", 52)}
+	enroll := func(name string) string {
 		t.Helper()
+		var missing []json.RawMessage
+		if err := json.Unmarshal(runCLI("users", "list", "--name", name, "--output", "json"), &missing); err != nil || len(missing) != 0 {
+			t.Fatal("new Headscale identity must have no existing user")
+		}
+		var user struct {
+			ID   json.Number `json:"id"`
+			Name string      `json:"name"`
+		}
+		if err := json.Unmarshal(runCLI("users", "create", name, "--output", "json"), &user); err != nil || user.ID == "" || user.Name != name {
+			t.Fatal("cannot create separate Headscale user:", err)
+		}
+		var listed []struct {
+			ID   json.Number `json:"id"`
+			Name string      `json:"name"`
+		}
+		if err := json.Unmarshal(runCLI("users", "list", "--name", name, "--output", "json"), &listed); err != nil || len(listed) != 1 || listed[0].Name != name || listed[0].ID != user.ID {
+			t.Fatal("cannot resolve existing Headscale user by exact name")
+		}
 		var result struct {
 			Key string `json:"key"`
 		}
@@ -172,10 +182,33 @@ func TestHeadscaleCompatibility(t *testing.T) {
 	// The engine debug knob disables its UDP sockets: traffic must use our DERP.
 	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
 	stateA := filepath.Join(dir, "client-a")
-	a := newClient("pc-a", stateA, enroll())
-	b := newClient("pc-b", filepath.Join(dir, "client-b"), enroll())
+	a := newClient("pc-a", stateA, enroll(users[0]))
+	b := newClient("pc-b", filepath.Join(dir, "client-b"), enroll(users[1]))
 	ipA, _ := a.TailscaleIPs()
 	ipB, _ := b.TailscaleIPs()
+	waitPeerVisibility(t, a, ipB, true)
+	localA, err := a.LocalClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var identified []map[string]string
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		query, cancel := context.WithTimeout(context.Background(), time.Second)
+		identityStatus, statusErr := localA.Status(query)
+		cancel()
+		if statusErr != nil {
+			t.Fatal(statusErr)
+		}
+		identified = peerIdentities(identityStatus, netip.MustParsePrefix("100.120.0.0/24"))
+		if len(identified) == 1 && identified[0]["id"] == strings.TrimPrefix(users[1], "el-") && identified[0]["ipv4"] == ipB.String() {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(identified) != 1 || identified[0]["id"] != strings.TrimPrefix(users[1], "el-") || identified[0]["ipv4"] != ipB.String() {
+		t.Fatalf("Headscale account did not resolve to the expected EnderLink peer ID: %+v", identified)
+	}
 	idA := nodeIdentity(t, a)
 	prefix := netip.MustParsePrefix("100.120.0.0/24")
 	if !prefix.Contains(ipA) || !prefix.Contains(ipB) || ipA == ipB {
@@ -216,22 +249,22 @@ func TestHeadscaleCompatibility(t *testing.T) {
 	checkDERPRoute(t, a, ipB)
 	checkBackendTraffic(t, a, b)
 	t.Log("checking two overlapping groups and ACL revocation")
-	c := newClient("pc-c", filepath.Join(dir, "client-c"), enroll())
+	c := newClient("pc-c", filepath.Join(dir, "client-c"), enroll(users[2]))
 	ipC, _ := c.TailscaleIPs()
 	if !prefix.Contains(ipC) || ipC == ipA || ipC == ipB {
 		t.Fatal("third node received an invalid or duplicate IPv4 address")
 	}
 	waitPeerVisibility(t, a, ipC, true)
 	waitPeerVisibility(t, b, ipC, true)
-	applyACLPolicy(t, runCLI, process, policy, [][2]netip.Addr{{ipA, ipB}})
+	applyACLPolicy(t, runCLI, process, policy, [][2]string{{users[0], users[1]}})
 	waitPeerVisibility(t, a, ipC, false)
 	waitPeerVisibility(t, b, ipC, false)
 	checkBlockedUDP(t, a, c)
-	applyACLPolicy(t, runCLI, process, policy, [][2]netip.Addr{{ipA, ipB}, {ipB, ipC}})
+	applyACLPolicy(t, runCLI, process, policy, [][2]string{{users[0], users[1]}, {users[1], users[2]}})
 	waitPeerVisibility(t, b, ipC, true)
 	checkBackendTraffic(t, b, c)
 	checkBlockedUDP(t, a, c)
-	applyACLPolicy(t, runCLI, process, policy, [][2]netip.Addr{{ipB, ipC}})
+	applyACLPolicy(t, runCLI, process, policy, [][2]string{{users[1], users[2]}})
 	waitPeerVisibility(t, a, ipB, false)
 	checkBlockedUDP(t, a, b)
 	checkBackendTraffic(t, b, c)
@@ -241,22 +274,52 @@ func TestHeadscaleCompatibility(t *testing.T) {
 	waitPeerVisibility(t, b, ipC, true)
 	checkBlockedUDP(t, a, b)
 	checkBackendTraffic(t, b, c)
+	applyACLPolicy(t, runCLI, process, policy, nil)
+	waitPeerVisibility(t, b, ipC, false)
+	checkBlockedUDP(t, b, c)
+	t.Log("checking database policy updates through Headscale CLI")
+	process.stop(t)
+	configBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedConfig := strings.Replace(string(configBytes), "mode: file", "mode: database", 1)
+	if updatedConfig == string(configBytes) {
+		t.Fatal("policy mode not found in test config")
+	}
+	if err := os.WriteFile(configPath, []byte(updatedConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	process = start()
+	runCLI("policy", "set", "--file", policy)
+	waitPeerVisibility(t, b, ipC, false)
+	dbPolicy := fmt.Sprintf("{\"acls\":[{\"action\":\"accept\",\"src\":[\"%s@\",\"%s@\"],\"dst\":[\"%s@:*\",\"%s@:*\"]}]}", users[1], users[2], users[1], users[2])
+	if err := os.WriteFile(policy, []byte(dbPolicy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI("policy", "set", "--file", policy)
+	waitPeerVisibility(t, b, ipC, true)
+	checkBackendTraffic(t, b, c)
+	process.stop(t)
+	process = start()
+	waitPeerVisibility(t, a, ipB, false)
+	waitPeerVisibility(t, b, ipC, true)
+	checkBackendTraffic(t, b, c)
 }
 
 func applyACLPolicy(t *testing.T, runCLI func(...string) []byte, process *headscaleProcess,
-	path string, pairs [][2]netip.Addr) {
+	path string, pairs [][2]string) {
 	t.Helper()
 	type rule struct {
 		Action string   `json:"action"`
 		Src    []string `json:"src"`
 		Dst    []string `json:"dst"`
 	}
-	var rules []rule
+	rules := []rule{{"accept", []string{"el-policy-deny-sentinel@"}, []string{"el-policy-deny-sentinel@:*"}}}
 	for _, pair := range pairs {
-		for _, direction := range [][2]netip.Addr{pair, {pair[1], pair[0]}} {
-			rules = append(rules, rule{"accept", []string{direction[0].String() + "/32"},
-				[]string{direction[1].String() + "/32:*"}})
-		}
+		rules = append(rules, rule{"accept",
+			[]string{pair[0] + "@", pair[1] + "@"},
+			[]string{pair[0] + "@:*", pair[1] + "@:*"}})
 	}
 	data, err := json.Marshal(struct {
 		ACLs []rule `json:"acls"`

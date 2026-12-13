@@ -8,7 +8,7 @@ import java.nio.file.Path
 internal object TuiCompletions {
     private val flags = mapOf(
         "world-publish" to listOf("--source", "--repository", "--closed"),
-        "world-send" to listOf("--peer", "--host", "--port", "--relay", "--source", "--closed", "--repository", "--profile"),
+        "world-send" to listOf("--peer", "--host", "--network-id", "--port", "--relay", "--source", "--closed", "--repository", "--profile"),
         "world-receive" to listOf("--iroh", "--peer", "--host", "--port", "--repository", "--profile"),
         "world-checkout" to listOf("--version", "--repository"),
         "world-import-owner" to listOf("--owner-uuid", "--repository"),

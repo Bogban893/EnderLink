@@ -20,18 +20,23 @@ data class NetworkSettings(
     val stateDirectory: String = "",
     val selectedServer: String = "",
     val defaultServer: String = "",
+    val coordinatorUrl: String = "",
 )
 
 /** Deployment supplies the public endpoint; no fictitious server or public Tailscale fallback. */
 object NetworkDefaults {
-    fun directory(): Path = Path.of(System.getProperty("user.home"), ".enderlink", "network-agent")
+    fun directory(): Path = System.getProperty("enderlink.network.agent.state")?.let(Path::of)
+        ?: Path.of(System.getProperty("user.home"), ".enderlink", "network-agent")
+    private fun properties(): Properties = Properties().apply {
+        NetworkDefaults::class.java.getResourceAsStream("/enderlink-network.properties")?.use(::load)
+    }
     fun server(): String {
-        val properties = Properties().apply {
-            NetworkDefaults::class.java.getResourceAsStream("/enderlink-network.properties")?.use(::load)
-        }
-        return (System.getProperty("enderlink.network.server") ?: properties.getProperty("server", ""))
+        return (System.getProperty("enderlink.network.server") ?: properties().getProperty("server", ""))
             .trim().takeIf(String::isNotEmpty)?.let(::normalizeNetworkServer).orEmpty()
     }
+    fun coordinator(): String = (System.getProperty("enderlink.network.coordinator")
+        ?: properties().getProperty("coordinator", ""))
+        .trim().takeIf(String::isNotEmpty)?.let(::normalizeCoordinatorUrl).orEmpty()
 }
 
 fun normalizeNetworkServer(input: String): String {
@@ -46,6 +51,18 @@ fun normalizeNetworkServer(input: String): String {
     return URI("https", null, uri.host.lowercase(), if (uri.port == 443) -1 else uri.port, null, null, null).toASCIIString()
 }
 
+fun normalizeCoordinatorUrl(input: String): String {
+    val value = input.trim()
+    if (value.startsWith("http://")) {
+        val uri = try { URI(value) } catch (_: Exception) { throw IOException("Некорректный адрес координатора") }
+        if (uri.host !in setOf("localhost", "127.0.0.1", "::1") || uri.rawUserInfo != null ||
+            uri.rawQuery != null || uri.rawFragment != null || uri.rawPath !in listOf("", "/") ||
+            (uri.port != -1 && uri.port !in 1..65535)) throw IOException("Координатору нужен HTTPS")
+        return URI("http", null, uri.host, uri.port, null, null, null).toASCIIString()
+    }
+    return normalizeNetworkServer(value)
+}
+
 internal class NetworkSettingsStore(private val directory: Path, private val defaultServer: String = NetworkDefaults.server()) {
     private val file = directory.resolve("settings.json")
     private var data = if (Files.exists(file)) readPrivateJson(file, 256 * 1024) else com.google.gson.JsonObject()
@@ -56,11 +73,14 @@ internal class NetworkSettingsStore(private val directory: Path, private val def
         val custom = data.string("customServer")
         val server = if (useDefault) defaultServer else normalizeNetworkServer(custom)
         val profile = data.getAsJsonObject("profiles")?.getAsJsonObject(serverId(server)) ?: com.google.gson.JsonObject()
-        return NetworkSettings(useDefault, custom, data.string("helperExecutable"), data.bool("autoConnect"),
+        val packagedServerReady = useDefault && defaultServer.isNotBlank() && NetworkDefaults.coordinator().isNotBlank()
+        return NetworkSettings(useDefault, custom, data.string("helperExecutable"), data.bool("autoConnect", packagedServerReady),
             profile.string("hostname", "enderlink-" + UUID.nameUUIDFromBytes(directory.toString().toByteArray()).toString().take(8)),
             profile.string("authKeyFile"), profile.string("tlsCaFile"), profile.string("ipv4Prefix", "100.120.0.0/24"),
             profile.string("stateDirectory", directory.resolve("servers").resolve(serverId(server)).resolve("state").toString()),
-            server, defaultServer)
+            server, defaultServer, profile.string("coordinatorUrl").ifBlank {
+                if (useDefault) NetworkDefaults.coordinator() else ""
+            })
     }
 
     fun select(useDefault: Boolean, address: String): NetworkSettings {
@@ -77,12 +97,14 @@ internal class NetworkSettingsStore(private val directory: Path, private val def
         if (!Regex("[a-zA-Z0-9][a-zA-Z0-9-]{0,62}").matches(settings.hostname)) throw IOException("Имя компьютера: 1–63 латинских буквы, цифры и дефис")
         if (!validPrefix(settings.ipv4Prefix))
             throw IOException("Укажите подсеть /16–/30 внутри 100.64.0.0/10, совпадающую с Headscale")
+        val coordinatorUrl = settings.coordinatorUrl.takeIf(String::isNotBlank)?.let(::normalizeCoordinatorUrl).orEmpty()
         for (path in listOf(settings.helperExecutable, settings.authKeyFile, settings.tlsCaFile)) {
             if (path.isNotBlank() && (!Path.of(path).isAbsolute || !Files.isRegularFile(Path.of(path)))) throw IOException("Выберите существующий файл: $path")
         }
         val profiles = data.getAsJsonObject("profiles") ?: com.google.gson.JsonObject().also { data.add("profiles", it) }
         if (profiles.size() >= 128 && !profiles.has(serverId(current.selectedServer))) throw IOException("Слишком много сохранённых серверов")
-        profiles.add(serverId(current.selectedServer), networkJson.toJsonTree(settings.copy(stateDirectory = current.stateDirectory)))
+        profiles.add(serverId(current.selectedServer), networkJson.toJsonTree(settings.copy(
+            stateDirectory = current.stateDirectory, coordinatorUrl = coordinatorUrl)))
         data.addProperty("helperExecutable", settings.helperExecutable)
         data.addProperty("autoConnect", settings.autoConnect)
         persist()

@@ -1,12 +1,13 @@
 package org.enderlink.desktop.presentation
 
 import org.enderlink.desktop.i18n.messages
-import org.enderlink.desktop.transfer.DesktopOperations
 import org.enderlink.desktop.transfer.WorldPublicationException
 import org.enderlink.desktop.minecraft.MinecraftSaves
 import org.enderlink.desktop.minecraft.MinecraftWorlds
 import org.enderlink.desktop.minecraft.ManagedSaveState
 import org.enderlink.desktop.transfer.TransferTarget
+import org.enderlink.agent.network.IncomingWorld
+import org.enderlink.agent.network.NetworkAgentClient
 import org.enderlink.desktop.settings.DesktopPreferences
 import org.enderlink.desktop.settings.DesktopSettings
 import org.enderlink.desktop.settings.DesktopWorldLibrary
@@ -45,7 +46,6 @@ import javax.swing.SwingUtilities
 internal class DesktopController(
     private val view: DesktopFrame,
     private val settings: DesktopSettings = DesktopSettings(),
-    private val operations: DesktopOperations = DesktopOperations(),
 ) {
     private val dialogs = DesktopDialogs(view)
     @Volatile private var installingMinecraft = false
@@ -58,10 +58,12 @@ internal class DesktopController(
     private var displayedRepositories = emptyList<String>()
     private var displayedMinecraftWorlds = emptyList<Path>()
     private val progress = TransferProgressPresenter(view.sendScreen, view.receiveScreen)
+    private val worldAgent = DesktopWorldAgent()
+    private val cancelled = AtomicBoolean()
     private val jobs = DesktopJobs(
         setBusy = view::setBusy,
         status = view::status,
-        beforeStart = { cancellable -> if (cancellable) operations.begin() },
+        beforeStart = { cancellable -> if (cancellable) { cancelled.set(false); worldAgent.begin() } },
         afterFinish = { installingMinecraft = false },
         onFailure = ::handleFailure,
     )
@@ -116,7 +118,7 @@ internal class DesktopController(
     }
 
     private fun handleFailure(failure: Throwable, cancellable: Boolean) {
-        if (failure is InterruptedException || cancellable && operations.wasCancelled) {
+        if (failure is InterruptedException || cancellable && cancelled.get()) {
             progress.fail(cancelled = true)
             view.statusCancelled(messages.text("status.cancelled"))
         } else if (failure is TransferRejectedException) {
@@ -138,6 +140,7 @@ internal class DesktopController(
             dialogs.warning(messages.text("transfer.source.required")); return
         }
         val target = tcpTarget(view.sendScreen.sendHost, view.sendScreen.sendPort) ?: return
+        val selectedPeerId = view.sendScreen.selectedPeerId()
         val repository = repository() ?: return
         val identity = if (source != null || view.sendScreen.lanNameField.text.isNotBlank())
             selectedPlayer(view.sendScreen.ownerField) ?: return else null
@@ -177,7 +180,20 @@ internal class DesktopController(
                     }
                 }
             }
-            try { operations.send(repository, source, target, ::statusAsync, progress::update, owner, guest, savesPath) }
+            try {
+                if (source != null || owner != null && guest != null) {
+                    statusAsync(messages.text("transfer.publishing"))
+                    try { worldAgent.publish(repository.workingDirectory.parent, source, savesPath, owner, guest) }
+                    catch (error: IOException) { throw WorldPublicationException(error) }
+                }
+                if (selectedPeerId == null) worldAgent.sendTcp(repository.workingDirectory.parent, target.host, target.port,
+                    ::statusAsync, progress::update)
+                else {
+                    if (cancelled.get()) throw InterruptedException(messages.text("status.cancelled"))
+                    worldAgent.send(repository.workingDirectory.parent, target.host, target.port, selectedPeerId,
+                        ::statusAsync, progress::update)
+                }
+            }
             catch (error: WorldPublicationException) { throw error }
             catch (error: IOException) { throw TransferOperationException(transferId, error) }
         }) { result ->
@@ -285,8 +301,8 @@ internal class DesktopController(
             val repositoryPath = library.repositoryForSave(sourcePath, existingPaths)
                 ?: active?.takeIf { it.parent == library.directory && WorldRepository(it).current() == null }
                 ?: library.create()
-            val repository = WorldRepository(repositoryPath)
-            MinecraftSaves.publish(repository, sourcePath, Path.of(saves), owner, guest)
+            worldAgent.begin()
+            worldAgent.publish(repositoryPath, sourcePath, Path.of(saves), owner, guest)
             runCatching { library.name(repositoryPath, sourcePath.fileName.toString()) }
                 .onFailure { System.err.println("EnderLink library name: ${it.message}") }
             repositoryPath
@@ -328,6 +344,7 @@ internal class DesktopController(
     fun startReceive() {
         if (servers.isRunning) { dialogs.warning(messages.text("server.stopFirst")); return }
         val target = tcpTarget(null, view.receiveScreen.receivePort) ?: return
+        val throughNetwork = view.receiveScreen.virtualNetwork.isSelected
         val repository = repository() ?: return
         val saves = minecraftDestination() ?: return
         val libraryRoot = Path.of(view.homeScreen.libraryRootField.text)
@@ -340,13 +357,19 @@ internal class DesktopController(
         jobs.run(messages.text("transfer.receiving"), cancellable = true, {
             if (repository.current() == null) {
                 statusAsync(messages.text("transfer.comparing"))
-                val cached = MinecraftSaves.cacheExisting(repository, saves.first, saves.second)
+                val cached = worldAgent.cache(repository.workingDirectory.parent, saves.first, saves.second)
                 if (cached > 0) statusAsync(messages.text("transfer.cached", cached.toString()))
             }
-            if (operations.wasCancelled) throw InterruptedException(messages.text("status.cancelled"))
-            val result = try { operations.receive(repository, target, ::statusAsync, progress::update) { manifest ->
-                confirmIncomingWorld(manifest)
-            } }
+            if (cancelled.get()) throw InterruptedException(messages.text("status.cancelled"))
+            val result = try {
+                if (throughNetwork) {
+                    val network = NetworkAgentClient().use { it.status() }
+                    if (network.state != "READY" || network.ipv4.isBlank()) throw IOException("Виртуальная сеть не готова")
+                    worldAgent.receive(repository.workingDirectory.parent, target.port, network.ipv4,
+                        ::confirmIncomingWorld, ::statusAsync, progress::update)
+                } else worldAgent.receiveTcp(repository.workingDirectory.parent, target.port,
+                    ::confirmIncomingWorld, ::statusAsync, progress::update)
+            }
                 catch (error: WorldConflictException) { throw error }
                 catch (error: TransferRejectedException) { throw error }
                 catch (error: IOException) { throw TransferOperationException(transferId, error) }
@@ -356,12 +379,13 @@ internal class DesktopController(
                     .onFailure { System.err.println("EnderLink library name: ${it.message}") }
             }
             SwingUtilities.invokeLater { lastParentFingerprint = result.parentFingerprint; saveSettings() }
-            if (operations.wasCancelled) throw InterruptedException(messages.text("status.cancelled"))
+            if (cancelled.get()) throw InterruptedException(messages.text("status.cancelled"))
             installingMinecraft = true
             SwingUtilities.invokeLater { view.setCanCancel(false) }
             statusAsync(messages.text("transfer.installing"))
             val installed = try {
-                MinecraftSaves.install(repository, saves.first, saves.second, result.parentFingerprint, owner, guest, ::resolvePlayerProfileConflict)
+                worldAgent.install(repository.workingDirectory.parent, saves.first, saves.second,
+                    result.parentFingerprint, owner, guest, ::resolvePlayerProfileConflict)
             }
             catch (error: InterruptedException) { throw error }
             catch (error: Exception) {
@@ -380,13 +404,21 @@ internal class DesktopController(
         val peer = messages.text("transfer.peerTcp")
         val files = manifest.entries.count { it.type == WorldEntryType.FILE }
         val bytes = manifest.entries.fold(0L) { total, entry -> Math.addExact(total, entry.size) }
+        return confirmIncomingWorld(peer, manifest.worldId, manifest.versionId, files, bytes)
+    }
+
+    private fun confirmIncomingWorld(incoming: IncomingWorld, peerId: String): Boolean =
+        confirmIncomingWorld(peerId.ifBlank { messages.text("transfer.peerTcp") }, incoming.worldId,
+            incoming.versionId, incoming.fileCount, incoming.totalBytes)
+
+    private fun confirmIncomingWorld(peer: String, worldId: String, versionId: String, files: Int, bytes: Long): Boolean {
         val accepted = AtomicBoolean(false)
         SwingUtilities.invokeAndWait {
-            if (!operations.wasCancelled) {
-                accepted.set(dialogs.confirmIncomingWorld(peer, manifest.worldId, manifest.versionId, files, size(bytes)))
+            if (!cancelled.get()) {
+                accepted.set(dialogs.confirmIncomingWorld(peer, worldId, versionId, files, size(bytes)))
             }
         }
-        return accepted.get() && !operations.wasCancelled
+        return accepted.get() && !cancelled.get()
     }
 
     private fun resolvePlayerProfileConflict(conflict: PlayerProfileConflictException): PlayerProfileChoice {
@@ -412,7 +444,9 @@ internal class DesktopController(
         ownerUuid = owner.toString()
         saveSettings()
         jobs.run(messages.text("minecraft.installing"), {
-            MinecraftSaves.install(repository, destination.first, destination.second, lastParentFingerprint, owner, guest, ::resolvePlayerProfileConflict)
+            worldAgent.begin()
+            worldAgent.install(repository.workingDirectory.parent, destination.first, destination.second,
+                lastParentFingerprint, owner, guest, ::resolvePlayerProfileConflict)
         }) { installed ->
             view.status(messages.text("minecraft.updated", installed.directory))
             view.receiveScreen.receiveProgressText.text = messages.text("minecraft.updatedSummary", installed.directory, installed.replacedFiles.toString())
@@ -436,8 +470,8 @@ internal class DesktopController(
         }
         val repository = repository() ?: return
         ownerUuid = owner.toString()
-        jobs.run(messages.text("player.importing"), { repository.importLegacyPlayer(owner) }) { manifest ->
-            view.status(messages.text("player.imported", shortId(manifest.versionId)))
+        jobs.run(messages.text("player.importing"), { worldAgent.begin(); worldAgent.importOwner(repository.workingDirectory.parent, owner) }) { versionId ->
+            view.status(messages.text("player.imported", shortId(versionId)))
             refreshStatus()
         }
     }
@@ -540,7 +574,10 @@ internal class DesktopController(
             view.statusWarning(messages.text("conflict.saved"))
             if (dialogs.confirmIncomingVersion(failure.local, failure.incoming)) {
                 val repository = repository() ?: return
-                jobs.run(messages.text("conflict.activating"), { repository.checkout(failure.incoming) }) {
+                jobs.run(messages.text("conflict.activating"), {
+                    worldAgent.begin()
+                    worldAgent.checkout(repository.workingDirectory.parent, failure.incoming)
+                }) {
                     refreshStatus()
                     view.statusSuccess(messages.text("conflict.activated"))
                 }
@@ -579,7 +616,7 @@ internal class DesktopController(
         if (installingMinecraft) { jobs.updateStatus(messages.text("minecraft.installFinishing")); return }
         dialogs.dismissIncomingWorld()
         jobs.updateStatus(messages.text("status.cancelling"))
-        Thread({ operations.cancel() }, "enderlink-cancel").apply { isDaemon = true; start() }
+        Thread({ cancelled.set(true); runCatching { worldAgent.cancel() } }, "enderlink-cancel").apply { isDaemon = true; start() }
     }
 
     private fun statusAsync(text: String) = jobs.updateStatus(text)

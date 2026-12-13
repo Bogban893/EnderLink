@@ -1,5 +1,6 @@
 package org.enderlink.desktop.ui.screens
 
+import org.enderlink.agent.network.NetworkPeerIdentity
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.desktop.ui.components.BlockButton
 import org.enderlink.desktop.ui.components.C
@@ -16,6 +17,7 @@ import org.enderlink.desktop.ui.components.connectionPanel
 import org.enderlink.desktop.ui.components.transferProgress
 import javax.swing.BoxLayout
 import javax.swing.JButton
+import javax.swing.JComboBox
 import javax.swing.JPanel
 import javax.swing.JTextField
 
@@ -34,6 +36,9 @@ internal class SendScreen(
     val ownerField = field()
     val lanNameField = field()
     val sendHost = field("127.0.0.1")
+    val peerSelector = JComboBox<String>()
+    private var peerAddresses = emptyList<NetworkPeerIdentity>()
+    private var updatingPeers = false
     val sendPort = field("25570")
     val sendProgress = TransferBar()
     val sendProgressText = label("", 12, C.muted)
@@ -66,11 +71,36 @@ internal class SendScreen(
             add(gap(7)); add(label(messages.text("player.lanNameHint"), 12, C.muted))
         }
         add(world); add(gap(20))
-        add(connectionPanel(sendHost, sendPort)); add(gap(20))
+        add(connectionPanel(sendHost, sendPort)); add(gap(8))
+        add(label(messages.text("send.peerSelect"), 13, C.text, true)); add(gap(6)); add(peerSelector)
+        add(gap(20))
         add(transferProgress(sendProgress, sendProgressText))
         add(gap(20))
         add(horizontal(BlockButton(messages.text("action.sendWorld"), true).also { actionButtons += it }.apply {
             addActionListener { onSend() }
         }, BlockButton(messages.text("action.cancel")).also { cancelButtons += it }.apply { addActionListener { onCancel() } }))
     }
+
+    init {
+        peerSelector.addActionListener {
+            if (!updatingPeers) peerAddresses.getOrNull(peerSelector.selectedIndex - 1)?.let { sendHost.text = it.ipv4 }
+        }
+        showPeers(emptyList())
+    }
+
+    fun showPeers(peers: List<NetworkPeerIdentity>) {
+        if (peerAddresses == peers && peerSelector.itemCount > 0) return
+        updatingPeers = true
+        try {
+            peerAddresses = peers
+            peerSelector.removeAllItems()
+            peerSelector.addItem(messages.text("send.peerNone"))
+            peers.forEach { peer -> peerSelector.addItem("${peer.id.take(12)}… — ${peer.ipv4}" +
+                if (peer.online == false) " (${messages.text("vpn.peerOffline")})" else "") }
+            peerSelector.selectedIndex = peers.indexOfFirst { it.ipv4 == sendHost.text.trim() }.let { if (it < 0) 0 else it + 1 }
+        } finally { updatingPeers = false }
+    }
+
+    fun selectedPeerId(): String? = peerAddresses.getOrNull(peerSelector.selectedIndex - 1)
+        ?.takeIf { it.ipv4 == sendHost.text.trim() }?.id
 }

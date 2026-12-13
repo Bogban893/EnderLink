@@ -33,6 +33,9 @@ TCP:
   world-checkout --repository <каталог> --version <ID>
   world-receive --repository <каталог> [--host <адрес>] [--port <порт>]
   world-send --repository <каталог> [--source <закрытый мир>] --host <адрес> [--port <порт>]
+Встроенная сеть с проверкой ID и подтверждением приёма:
+  world-receive --repository <каталог> --network [--port <порт>]
+  world-send --repository <каталог> [--source <закрытый мир>] --network-id <ID> [--port <порт>]
 Интернет:
   id | friends
   add <имя> <ID> | remove <имя>
@@ -59,6 +62,8 @@ data class CliOptions(
     val version: String? = null,
     val ownerUuid: String? = null,
     val retries: Int = 2,
+    val networkId: String? = null,
+    val networkReceive: Boolean = false,
 )
 
 fun parseArguments(args: Array<String>): CliOptions {
@@ -81,8 +86,8 @@ fun parseArguments(args: Array<String>): CliOptions {
             "send" -> base + setOf("--file", "--directory", "--relay", "--retries")
             "receive" -> base + setOf("--output", "--retries")
             "connect" -> base + "--relay"
-            "world-send" -> base + setOf("--repository", "--source", "--relay")
-            "world-receive" -> base + "--repository"
+            "world-send" -> base + setOf("--repository", "--source", "--relay", "--network-id")
+            "world-receive" -> base + setOf("--repository", "--network")
             else -> base
         }
     }
@@ -92,7 +97,7 @@ fun parseArguments(args: Array<String>): CliOptions {
         val key = args[index]
         require(key in allowed) { "Неизвестный параметр: $key" }
         require(key !in options) { "Параметр указан повторно: $key" }
-        if (key in setOf("--iroh", "--debug")) { options[key] = "true"; index++; continue }
+        if (key in setOf("--iroh", "--debug", "--network")) { options[key] = "true"; index++; continue }
         require(index + 1 < args.size && !args[index + 1].startsWith("--")) { "Не указано значение $key" }
         options[key] = args[index + 1]
         index += 2
@@ -104,11 +109,15 @@ fun parseArguments(args: Array<String>): CliOptions {
     require(peer == null || peer.isNotBlank()) { "Имя друга не должно быть пустым" }
     require(profile == null || profile.isNotBlank()) { "Путь профиля не должен быть пустым" }
     val iroh = "--iroh" in options || peer != null
+    val builtIn = "--network" in options || "--network-id" in options
+    require(!builtIn || !iroh) { "Встроенная сеть и iroh не используются одновременно" }
+    require("--network" !in options || command == "world-receive" && host == null) { "--network доступен только для world-receive без --host" }
+    require("--network-id" !in options || command == "world-send") { "--network-id доступен только для world-send" }
     if (iroh) {
         require(host == null && "--port" !in options) { "Для iroh используйте --peer, без --host и --port" }
         require(command !in setOf("connect", "send", "world-send") || peer != null) { "Для iroh необходим --peer <имя>" }
     } else if (command in networkCommands) {
-        require(command !in setOf("connect", "send", "world-send") || host != null) { "Для $command необходим --host или --peer" }
+        require(command !in setOf("connect", "send", "world-send") || host != null || command == "world-send" && "--network-id" in options) { "Для $command необходим --host, --network-id или --peer" }
         require(profile == null && "--relay" !in options && "--debug" !in options) { "--profile, --relay и --debug используются с iroh" }
     }
     options["--relay"]?.let(::validateRelay)
@@ -132,7 +141,8 @@ fun parseArguments(args: Array<String>): CliOptions {
     require(retries in 0..5) { "Число повторов должно быть от 0 до 5" }
     return CliOptions(command, host, port, options["--file"], options["--output"], options["--directory"],
         iroh, peer, profile, options["--relay"], "--debug" in options, positional.getOrNull(0), positional.getOrNull(1),
-        options["--repository"], options["--source"], options["--version"], options["--owner-uuid"], retries)
+        options["--repository"], options["--source"], options["--version"], options["--owner-uuid"], retries,
+        options["--network-id"], "--network" in options)
 }
 
 fun main(args: Array<String>) {

@@ -14,10 +14,11 @@ public final class FakeNetworkHelper {
         } else if (!mode.equals("slow")) {
             emit(control, "{\"version\":1,\"event\":\"ready\",\"ipv4\":\"100.120.0.10\",\"peer_count\":1}");
         }
-        if (mode.equals("routes") || mode.equals("invalid-routes")) {
+        if (mode.startsWith("routes:") || mode.equals("invalid-routes") || mode.equals("invalid-identity")) {
             Thread.sleep(350);
-            String route = mode.equals("routes") ? "DIRECT" : "UNSUPPORTED";
-            emit(control, "{\"version\":1,\"event\":\"status\",\"ipv4\":\"100.120.0.10\",\"peer_count\":1,\"routes\":[{\"ipv4\":\"100.120.0.2\",\"route\":\"" + route + "\"}]}");
+            String route = mode.equals("invalid-routes") ? "UNSUPPORTED" : "DIRECT";
+            String id = mode.startsWith("routes:") ? mode.substring("routes:".length()) : "invalid";
+            emit(control, "{\"version\":1,\"event\":\"status\",\"ipv4\":\"100.120.0.10\",\"peer_count\":1,\"routes\":[{\"ipv4\":\"100.120.0.2\",\"route\":\"" + route + "\"}],\"peer_identities\":[{\"id\":\"" + id + "\",\"ipv4\":\"100.120.0.2\",\"online\":true}]}");
         }
         if (mode.equals("crash")) {
             Thread.sleep(600);

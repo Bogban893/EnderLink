@@ -3,14 +3,78 @@ package org.enderlink.desktop.ui.screens
 import org.enderlink.agent.network.NetworkSettings
 import org.enderlink.agent.network.NetworkSnapshot
 import org.enderlink.agent.network.NetworkPeerRoute
+import org.enderlink.agent.network.NetworkPeerIdentity
+import org.enderlink.agent.network.NetworkGroupsSnapshot
+import org.enderlink.agent.network.NetworkChatSnapshot
+import org.enderlink.agent.network.WorldOperationSnapshot
+import org.enderlink.agent.network.IncomingWorld
+import org.enderlink.network.groups.GroupChatMessage
+import org.enderlink.network.groups.GroupResult
+import org.enderlink.network.groups.GroupView
 import org.enderlink.desktop.i18n.messages
 import java.awt.Component
 import java.awt.Container
 import javax.swing.JButton
+import javax.swing.JComboBox
 import javax.swing.SwingUtilities
 import kotlin.test.*
 
 class NetworkScreenTest {
+    @Test
+    fun `shared world operation can be reviewed and cancelled after opening network screen`() = SwingUtilities.invokeAndWait {
+        val actions = mutableListOf<String>()
+        val screen = NetworkScreen({}, {}, {}, {}, {}, {}, {}, {}, onWorldAction = { action, id ->
+            actions += "$action:$id"
+        })
+        val pending = WorldOperationSnapshot(5, "operation-1", "WAITING_APPROVAL", "RECEIVE", "READINESS", 0, 100,
+            incoming = IncomingWorld("world-1", "sha256:version", 2, 100), peerId = "sender-id")
+        screen.showWorldOperation(pending)
+        screen.panel.click("vpn.worldApprove")
+        screen.panel.click("vpn.worldReject")
+        screen.panel.click("vpn.worldCancel")
+        assertEquals(listOf("approve:operation-1", "reject:operation-1", "cancel:operation-1"), actions)
+        screen.showWorldOperation(pending.copy(state = "RUNNING", phase = "ACTIVATION"))
+        assertFalse(screen.panel.descendants().filterIsInstance<JButton>().single { it.text == messages.text("vpn.worldCancel") }.isEnabled)
+    }
+
+    @Test
+    fun `group selection fills the ID and actions stay available while connected`() = SwingUtilities.invokeAndWait {
+        val actions = mutableListOf<String>()
+        val screen = NetworkScreen({}, {}, {}, {}, {}, {}, {}, {}, { actions += it }, { actions += "chat" })
+        val settings = NetworkSettings(selectedServer = "https://server.example", hostname = "pc",
+            coordinatorUrl = "https://coordinator.example")
+        screen.showSettings(settings)
+        screen.render(NetworkSnapshot(1, "READY", "100.120.0.10", 1, "", settings, true, "instance"))
+        screen.setBusy(false)
+        val groupId = "00000000-0000-0000-0000-000000000001"
+        val otherId = "00000000-0000-0000-0000-000000000002"
+        screen.showGroups(NetworkGroupsSnapshot(settings.coordinatorUrl, "own-id",
+            GroupResult(listOf(GroupView(groupId, "Friends", "own-id", true, setOf("own-id"), emptySet()),
+                GroupView(otherId, "Other", "friend-id", true, setOf("friend-id", "own-id"), emptySet())), emptySet())))
+        assertEquals(groupId, screen.groupId.text)
+        screen.showChat(NetworkChatSnapshot(2, settings.coordinatorUrl,
+            listOf(GroupChatMessage("00000000-0000-0000-0000-000000000003", groupId, "own-id", "first", 1),
+                GroupChatMessage("00000000-0000-0000-0000-000000000004", otherId, "friend-id", "second", 2)), ""))
+        assertContains(screen.chatHistory.text, "first")
+        assertFalse(screen.chatHistory.text.contains("second"))
+        screen.panel.descendants().filterIsInstance<JComboBox<*>>().single().selectedIndex = 1
+        assertEquals(otherId, screen.groupId.text)
+        assertContains(screen.chatHistory.text, "second")
+        assertFalse(screen.chatHistory.text.contains("first"))
+        screen.chatInput.text = "reply"
+        screen.panel.click("vpn.chatSend")
+        assertContains(actions, "chat")
+        screen.panel.click("vpn.groupsInvite")
+        assertContains(actions, "invite")
+        screen.clearGroups()
+        assertEquals("", screen.groupId.text)
+        assertFalse(screen.chatHistory.text.contains("second"))
+        assertFalse(screen.chatInput.isEnabled)
+        screen.setBusy(true)
+        screen.panel.click("vpn.groupsRefresh")
+        assertEquals(listOf("chat", "invite"), actions)
+    }
+
     @Test
     fun `server choice is editable while disconnected and connection actions reflect the shared state`() = SwingUtilities.invokeAndWait {
         val calls = mutableListOf<String>()
@@ -42,9 +106,11 @@ class NetworkScreenTest {
         screen.probeButton.doClick(0)
         screen.render(idle.copy(sequence = 4, state = "READY", active = true,
             lastProbe = org.enderlink.agent.network.NetworkProbeSnapshot("100.120.0.2:25571", "REACHABLE"),
-            routes = listOf(NetworkPeerRoute("100.120.0.2", "DERP"))))
+            routes = listOf(NetworkPeerRoute("100.120.0.2", "DERP")),
+            peerIdentities = listOf(NetworkPeerIdentity("friend-id", "100.120.0.2"))))
         assertTrue(screen.probeResult.text.contains("TCP"))
         assertTrue(screen.routeResults.text.contains("100.120.0.2"))
+        assertTrue(screen.routeResults.text.contains("friend-id"))
         assertEquals(listOf("server", "reset", "save", "import", "connect", "disconnect", "probe"), calls)
     }
 

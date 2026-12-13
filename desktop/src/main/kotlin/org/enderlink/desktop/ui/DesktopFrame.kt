@@ -59,12 +59,17 @@ internal class DesktopFrame : JFrame("${messages.text("app.title")} · ${Desktop
     val networkScreen: NetworkScreen = NetworkScreen({ networkController.selectServer() }, { networkController.resetServer() },
         { networkController.save() }, { networkController.save(connect = true) }, { networkController.disconnect() },
         { networkController.probe() },
-        { networkController.importConfig() }, { networkController.chooseFile(it) })
+        { networkController.importConfig() }, { networkController.chooseFile(it) },
+        { networkController.groups(it) }, { networkController.chatSend() },
+        { action, operation -> networkController.worldAction(action, operation) })
     private val actionButtons = homeScreen.actionButtons + sendScreen.actionButtons +
         receiveScreen.actionButtons + serverScreen.actionButtons
     private val cancelButtons = sendScreen.cancelButtons + receiveScreen.cancelButtons
     private val controller = DesktopController(this)
-    private val networkController: NetworkController = NetworkController(networkScreen, this)
+    private val networkController: NetworkController = NetworkController(networkScreen, this, { snapshot ->
+        sendScreen.showPeers(if (snapshot.state == "READY") snapshot.peerIdentities.orEmpty() else emptyList())
+        receiveScreen.showNetworkReady(snapshot.state == "READY" && snapshot.settings.coordinatorUrl.isNotBlank())
+    })
     private val serverTimer = Timer(1000) { controller.servers.watchServer() }
 
     init {

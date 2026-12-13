@@ -45,8 +45,8 @@ _enderlink_cli_complete() {
         world-import-owner) options=(--repository --owner-uuid --help) ;;
         world-status) options=(--repository --help) ;;
         world-checkout) options=(--repository --version --help) ;;
-        world-send) options=(--repository --source --host --port --peer --iroh --profile --relay --debug --help) ;;
-        world-receive) options=(--repository --host --port --iroh --peer --profile --debug --help) ;;
+        world-send) options=(--repository --source --host --port --peer --network-id --iroh --profile --relay --debug --help) ;;
+        world-receive) options=(--repository --network --host --port --iroh --peer --profile --debug --help) ;;
         id|friends) options=(--profile --help) ;;
         add) (( COMP_CWORD < 4 )) && return 0; options=(--profile) ;;
         remove) (( COMP_CWORD < 3 )) && return 0; options=(--profile) ;;

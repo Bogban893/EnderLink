@@ -5,18 +5,19 @@ import java.io.IOException
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.time.Duration
 
-/** Blocking HTTPS client. The caller owns the locked profile and its permanent signing ID. */
+/** Blocking HTTPS client. Profile overloads use the caller's lock; execute can sign briefly. */
+data class SignedGroupRequest(val signerId: String, val bytes: ByteArray)
+
+fun interface GroupSigner {
+    fun sign(nonce: ByteArray, operation: GroupRequest.Operation, groupId: String,
+             targetId: String, name: String): SignedGroupRequest
+}
+
 class GroupClient(private val baseUri: URI, private val http: HttpClient = HttpClient.newBuilder()
     .connectTimeout(Duration.ofSeconds(5)).build()) {
-    init {
-        require(baseUri.scheme == "https" || baseUri.scheme == "http" &&
-            baseUri.host in setOf("localhost", "127.0.0.1", "::1")) { "Координатору нужен HTTPS" }
-        require(baseUri.userInfo == null && baseUri.query == null && baseUri.fragment == null &&
-            (baseUri.path.isNullOrEmpty() || baseUri.path == "/")) { "Некорректный адрес координатора" }
-    }
+    private val transport = CoordinatorHttp(baseUri, http)
 
     fun list(profile: IrohProfile): GroupResult = send(profile, GroupRequest.Operation.LIST)
     fun create(profile: IrohProfile, name: String): GroupResult = send(profile, GroupRequest.Operation.CREATE, name = name)
@@ -30,27 +31,20 @@ class GroupClient(private val baseUri: URI, private val http: HttpClient = HttpC
 
     private fun send(profile: IrohProfile, operation: GroupRequest.Operation, groupId: String = "",
                      targetId: String = "", name: String = ""): GroupResult {
-        val challenge = request("challenge", HttpRequest.BodyPublishers.noBody(), "GET", 32)
-        if (challenge.size != 32) throw IOException("Координатор не выдал проверочный код")
-        val payload = GroupProtocol.encode(GroupRequest(operation, challenge, profile.id, groupId, targetId, name))
-        val signed = GroupProtocol.signed(payload, profile.signProof(payload))
-        return GroupProtocol.decodeResult(request("groups", HttpRequest.BodyPublishers.ofByteArray(signed),
-            "POST", GroupProtocol.MAX_RESPONSE))
+        return execute(operation, groupId, targetId, name, GroupSigner { nonce, op, group, target, title ->
+            val payload = GroupProtocol.encode(GroupRequest(op, nonce, profile.id, group, target, title))
+            SignedGroupRequest(profile.id, GroupProtocol.signed(payload, profile.signProof(payload)))
+        }).second
     }
 
-    private fun request(path: String, body: HttpRequest.BodyPublisher, method: String, limit: Int): ByteArray = try {
-        val message = HttpRequest.newBuilder(baseUri.resolve(path)).timeout(Duration.ofSeconds(10))
-            .header("Content-Type", "application/octet-stream").method(method, body).build()
-        val response = http.send(message, HttpResponse.BodyHandlers.ofInputStream())
-        response.body().use { input ->
-            val bytes = input.readNBytes(limit + 1)
-            if (bytes.size > limit) throw IOException("Слишком большой ответ координатора")
-            if (response.statusCode() != 200) throw IOException("Координатор ответил ${response.statusCode()}: " +
-                bytes.toString(Charsets.UTF_8).take(200))
-            bytes
-        }
-    } catch (e: InterruptedException) {
-        Thread.currentThread().interrupt()
-        throw IOException("Обращение к координатору прервано", e)
+    /** A signer can lock the profile only for the signature, then release it before the HTTP request. */
+    fun execute(operation: GroupRequest.Operation, groupId: String = "", targetId: String = "",
+                name: String = "", signer: GroupSigner): Pair<String, GroupResult> {
+        val challenge = transport.request("challenge", HttpRequest.BodyPublishers.noBody(), "GET", 32)
+        if (challenge.size != 32) throw IOException("Координатор не выдал проверочный код")
+        val signed = signer.sign(challenge, operation, groupId, targetId, name)
+        val result = GroupProtocol.decodeResult(transport.request("groups", HttpRequest.BodyPublishers.ofByteArray(signed.bytes),
+            "POST", GroupProtocol.MAX_RESPONSE))
+        return signed.signerId to result
     }
 }

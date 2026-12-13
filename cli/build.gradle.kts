@@ -28,6 +28,7 @@ kotlin {
 
 tasks.test {
     useJUnitPlatform()
+    systemProperty("enderlink.agent.classpath", sourceSets.test.get().runtimeClasspath.asPath)
 }
 
 tasks.named<JavaExec>("run") {

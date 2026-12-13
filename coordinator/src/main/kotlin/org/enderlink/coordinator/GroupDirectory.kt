@@ -20,7 +20,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.UUID
 
-/** Durable membership only. VPN enrollment and policy enforcement use this state, not the ELD1 directory. */
+/** Durable membership used for policy publication and enrollment authorization. */
 data class GroupRecord(
     val id: String,
     val name: String,
@@ -30,11 +30,12 @@ data class GroupRecord(
 )
 
 /** Serializes changes and commits a complete checksum-protected ELG1 snapshot atomically. */
-class GroupDirectory(path: Path) : Closeable {
+class GroupDirectory(path: Path, private val policyPublisher: GroupPolicyPublisher? = null) : Closeable {
     private val file = path.toAbsolutePath().normalize()
     private val lockChannel: FileChannel
     private val lock: FileLock
     private var groups: Map<String, GroupRecord>
+    private var publishedPolicy: String? = null
     private var closed = false
 
     init {
@@ -44,7 +45,11 @@ class GroupDirectory(path: Path) : Closeable {
         lock = try { lockChannel.tryLock() ?: throw IOException("Каталог групп уже открыт другим процессом") }
             catch (e: OverlappingFileLockException) { lockChannel.close(); throw IOException("Каталог групп уже открыт", e) }
             catch (e: Exception) { lockChannel.close(); throw e }
-        groups = try { read() } catch (e: Exception) { lock.release(); lockChannel.close(); throw e }
+        groups = try {
+            read().also { loaded ->
+                if (policyPublisher != null) publish(HeadscaleGroupPolicy.render(loaded.values))
+            }
+        } catch (e: Exception) { lock.release(); lockChannel.close(); throw e }
     }
 
     @Synchronized fun create(ownerId: String, name: String): GroupRecord {
@@ -81,7 +86,7 @@ class GroupDirectory(path: Path) : Closeable {
         val group = existing(groupId)
         if (actor == group.ownerId) throw IOException("Создатель удаляет группу целиком")
         if (actor !in group.members && actor !in group.invited) throw IOException("Участник не найден")
-        replace(group.copy(members = group.members - actor, invited = group.invited - actor))
+        replace(group.copy(members = group.members - actor, invited = group.invited - actor), removesAccess = true)
     }
 
     @Synchronized fun revoke(actorId: String, groupId: String, targetId: String) {
@@ -89,18 +94,24 @@ class GroupDirectory(path: Path) : Closeable {
         val target = validId(targetId)
         if (target == group.ownerId) throw IOException("Нельзя исключить создателя")
         if (target !in group.members && target !in group.invited) throw IOException("Участник не найден")
-        replace(group.copy(members = group.members - target, invited = group.invited - target))
+        replace(group.copy(members = group.members - target, invited = group.invited - target), removesAccess = true)
     }
 
     @Synchronized fun delete(actorId: String, groupId: String) {
         owned(actorId, groupId)
-        change { it.remove(groupId) }
+        change(removesAccess = true) { it.remove(groupId) }
     }
 
     @Synchronized fun groupsFor(id: String): List<GroupRecord> {
         requireOpen()
         val actor = validId(id)
         return groups.values.filter { actor in it.members || actor in it.invited }.sortedBy(GroupRecord::id)
+    }
+
+    /** A complete immutable view for deriving server-side network policy. */
+    @Synchronized fun snapshot(): List<GroupRecord> {
+        requireOpen()
+        return groups.values.sortedBy(GroupRecord::id)
     }
 
     /** Authorization is a union: leaving one group keeps a connection allowed by another shared group. */
@@ -115,13 +126,45 @@ class GroupDirectory(path: Path) : Closeable {
     private fun owned(actorId: String, groupId: String): GroupRecord = existing(groupId).also {
         if (it.ownerId != validId(actorId)) throw IOException("Составом управляет только создатель группы")
     }
-    private fun replace(group: GroupRecord): GroupRecord { change { it[group.id] = group }; return group }
-    private fun change(action: (MutableMap<String, GroupRecord>) -> Unit) {
+    @Synchronized fun ensurePolicyPublished() {
         requireOpen()
+        if (policyPublisher == null) return
+        val current = HeadscaleGroupPolicy.render(groups.values)
+        if (current != publishedPolicy) publish(current)
+    }
+
+    private fun replace(group: GroupRecord, removesAccess: Boolean = false): GroupRecord {
+        change(removesAccess) { it[group.id] = group }
+        return group
+    }
+    private fun change(removesAccess: Boolean = false, action: (MutableMap<String, GroupRecord>) -> Unit) {
+        requireOpen()
+        if (!removesAccess) ensurePolicyPublished()
         val updated = groups.toMutableMap()
         action(updated)
-        write(updated)
+        val oldPolicy = if (policyPublisher != null) HeadscaleGroupPolicy.render(groups.values) else null
+        val newPolicy = if (policyPublisher != null) HeadscaleGroupPolicy.render(updated.values) else null
+        val policyChanged = oldPolicy != newPolicy
+        // A revocation must reach Headscale before the durable group state acknowledges it.
+        if (removesAccess && policyChanged) publish(newPolicy!!)
+        try { write(updated) } catch (error: Exception) {
+            if (removesAccess && policyChanged) {
+                try { publish(oldPolicy!!) } catch (rollback: Exception) { error.addSuppressed(rollback) }
+            }
+            throw error
+        }
         groups = updated
+        // A grant becomes active only after its membership has been committed.
+        if (!removesAccess && policyChanged) publish(newPolicy!!)
+    }
+
+    private fun publish(policy: String) {
+        try { policyPublisher?.publish(policy); publishedPolicy = policy }
+        catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw GroupPolicyUnavailable(error)
+        }
+        catch (error: Exception) { throw GroupPolicyUnavailable(error) }
     }
 
     private fun read(): Map<String, GroupRecord> {

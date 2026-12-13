@@ -73,4 +73,80 @@ class GroupDirectoryTest {
         assertFailsWith<IOException> { GroupDirectory(file) }
         assertTrue(Files.readAllBytes(file).contentEquals(bytes))
     }
+
+    @Test
+    fun `policy failure blocks revocation and retries committed grants`() {
+        val a = id("A"); val b = id("B")
+        val file = root.resolve("groups.dat")
+        val published = mutableListOf<String>()
+        var fail = false
+        var revokedBeforeDiskCommit = false
+        val publisher = GroupPolicyPublisher { policy ->
+            if (fail) throw IOException("Headscale unavailable")
+            if (published.size == 2 && !policy.contains(HeadscaleGroupPolicy.username(b))) {
+                revokedBeforeDiskCommit = Files.readAllBytes(file).toString(Charsets.ISO_8859_1).contains(b)
+            }
+            published += policy
+        }
+        GroupDirectory(file, publisher).use { groups ->
+            assertEquals(1, published.size) // Startup publishes the closed policy.
+            val group = groups.create(a, "Shared")
+            groups.invite(a, group.id, b)
+            assertEquals(1, published.size) // Invitations cannot open a route.
+
+            fail = true
+            assertFailsWith<GroupPolicyUnavailable> { groups.accept(b, group.id) }
+            assertEquals(setOf(b), groups.allowedPeers(a)) // Durable grant waits for recovery.
+            assertFailsWith<GroupPolicyUnavailable> { groups.ensurePolicyPublished() }
+            fail = false
+            groups.ensurePolicyPublished()
+            assertEquals(2, published.size)
+            assertTrue(published.last().contains(HeadscaleGroupPolicy.username(b)))
+
+            fail = true
+            assertFailsWith<GroupPolicyUnavailable> { groups.revoke(a, group.id, b) }
+            assertEquals(setOf(b), groups.allowedPeers(a)) // No acknowledged revocation without ACL.
+            fail = false
+            groups.revoke(a, group.id, b)
+            assertTrue(groups.allowedPeers(a).isEmpty())
+            assertTrue(revokedBeforeDiskCommit)
+            assertEquals(3, published.size)
+            assertTrue(published.last().contains("el-policy-deny-sentinel@"))
+        }
+        GroupDirectory(file, publisher).use { groups ->
+            assertTrue(groups.allowedPeers(a).isEmpty())
+            assertEquals(4, published.size) // Restart reconciles policy from disk.
+        }
+    }
+
+    @Test
+    fun `failed startup policy publication releases group file lock`() {
+        val file = root.resolve("groups.dat")
+        assertFailsWith<GroupPolicyUnavailable> {
+            GroupDirectory(file, GroupPolicyPublisher { throw IOException("Headscale unavailable") })
+        }
+        GroupDirectory(file).use { assertTrue(it.snapshot().isEmpty()) }
+    }
+
+    @Test
+    fun `revoking an unpublished grant never opens a temporary route`() {
+        val a = id("A"); val b = id("B")
+        var failGrant = false
+        val published = mutableListOf<String>()
+        val publisher = GroupPolicyPublisher { policy ->
+            if (failGrant && policy.contains(HeadscaleGroupPolicy.username(b)))
+                throw IOException("Headscale unavailable")
+            published += policy
+        }
+        GroupDirectory(root.resolve("groups.dat"), publisher).use { groups ->
+            val group = groups.create(a, "Shared")
+            groups.invite(a, group.id, b)
+            failGrant = true
+            assertFailsWith<GroupPolicyUnavailable> { groups.accept(b, group.id) }
+            failGrant = false
+            groups.revoke(a, group.id, b)
+            assertTrue(groups.allowedPeers(a).isEmpty())
+            assertTrue(published.none { it.contains(HeadscaleGroupPolicy.username(b)) })
+        }
+    }
 }

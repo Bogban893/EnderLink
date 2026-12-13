@@ -15,9 +15,6 @@ import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 import java.util.UUID
 
-data class TransferTarget(val host: String = "", val port: Int = 25570)
-class WorldPublicationException(cause: IOException) : IOException(cause.message, cause)
-
 /** Keeps the current socket or listener closeable so a waiting receive can be cancelled. */
 class DesktopOperations {
     private val active = AtomicReference<AutoCloseable?>()
@@ -38,6 +35,18 @@ class DesktopOperations {
         guest: UUID? = null,
         savesDirectory: Path? = null,
     ): WorldTransferStats {
+        publish(repository, source, message, owner, guest, savesDirectory)
+        checkActive()
+        return withConnection(target, receiving = false, message) { connection ->
+            WorldTransfer.send(repository, connection, progress) {
+                message(phaseText(it))
+                if (it == WorldTransferPhase.OBJECTS) connection.readTimeoutMs = 300_000
+            }
+        }
+    }
+
+    fun publish(repository: WorldRepository, source: Path?, message: (String) -> Unit,
+                owner: UUID? = null, guest: UUID? = null, savesDirectory: Path? = null) {
         if (source != null || owner != null && guest != null) {
             message(messages.text("transfer.publishing"))
             try {
@@ -49,13 +58,6 @@ class DesktopOperations {
                 }
             }
             catch (error: IOException) { throw WorldPublicationException(error) }
-        }
-        checkActive()
-        return withConnection(target, receiving = false, message) { connection ->
-            WorldTransfer.send(repository, connection, progress) {
-                message(phaseText(it))
-                if (it == WorldTransferPhase.OBJECTS) connection.readTimeoutMs = 300_000
-            }
         }
     }
 

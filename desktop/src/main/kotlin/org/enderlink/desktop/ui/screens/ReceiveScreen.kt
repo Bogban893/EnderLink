@@ -15,6 +15,7 @@ import org.enderlink.desktop.ui.components.connectionPanel
 import org.enderlink.desktop.ui.components.transferProgress
 import javax.swing.BoxLayout
 import javax.swing.JButton
+import javax.swing.JCheckBox
 import javax.swing.JPanel
 import javax.swing.JTextField
 
@@ -27,6 +28,8 @@ internal class ReceiveScreen(
     onImportPlayerJson: () -> Unit = {},
 ) {
     val receivePort = field("25570")
+    val virtualNetwork = JCheckBox(messages.text("receive.virtualNetwork")).apply { isOpaque = false; foreground = C.text }
+    private var networkReady = false
     val savesField = field()
     val saveNameField = field()
     val ownerField = field()
@@ -44,7 +47,7 @@ internal class ReceiveScreen(
             add(label(messages.text("receive.conflictHint"), 12, C.muted))
         }
         add(info); add(gap(20))
-        add(connectionPanel(null, receivePort)); add(gap(20))
+        add(connectionPanel(null, receivePort)); add(gap(8)); add(virtualNetwork); add(gap(20))
         add(Surface().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             add(label(messages.text("receive.installSection"), 11, C.green, true)); add(gap(12))
@@ -67,5 +70,11 @@ internal class ReceiveScreen(
         }, BlockButton(messages.text("action.install")).also { actionButtons += it }.apply {
             addActionListener { onInstall() }
         }))
+    }
+
+    fun showNetworkReady(ready: Boolean) {
+        if (networkReady != ready) virtualNetwork.isSelected = ready
+        networkReady = ready
+        virtualNetwork.isEnabled = ready
     }
 }

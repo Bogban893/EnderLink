@@ -31,8 +31,73 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
     fun probe(peer: String) = request("probe") { addProperty("peer", peer) }
     fun importConfig(path: Path) = request("import_config") { addProperty("path", path.toAbsolutePath().normalize().toString()) }
     fun shutdown() = request("shutdown")
+    fun chatStatus(): NetworkChatSnapshot = chatRequest("chat_status")
+    fun worldStatus(): WorldOperationSnapshot = worldRequest("world_status")
+    fun worldWatch(after: Long): WorldOperationSnapshot = worldRequest("world_watch") { addProperty("after", after) }
+    fun worldStartSend(repository: Path, host: String, port: Int, peerId: String): WorldOperationSnapshot = worldRequest("world_start_send") {
+        addProperty("repository", repository.toAbsolutePath().normalize().toString()); addProperty("host", host)
+        addProperty("port", port); addProperty("peerId", peerId)
+    }
+    fun worldStartReceive(repository: Path, port: Int, bind: String = ""): WorldOperationSnapshot = worldRequest("world_start_receive") {
+        addProperty("repository", repository.toAbsolutePath().normalize().toString()); addProperty("bind", bind); addProperty("port", port)
+    }
+    fun worldStartTcpSend(repository: Path, host: String, port: Int): WorldOperationSnapshot = worldRequest("world_start_tcp_send") {
+        addProperty("repository", repository.toAbsolutePath().normalize().toString()); addProperty("host", host); addProperty("port", port)
+    }
+    fun worldStartTcpReceive(repository: Path, port: Int, bind: String = ""): WorldOperationSnapshot = worldRequest("world_start_tcp_receive") {
+        addProperty("repository", repository.toAbsolutePath().normalize().toString()); addProperty("bind", bind); addProperty("port", port)
+    }
+    fun worldStartIrohSend(repository: Path, profile: Path, friend: String, relay: String? = null): WorldOperationSnapshot = worldRequest("world_start_iroh_send") {
+        addProperty("repository", repository.toAbsolutePath().normalize().toString()); addProperty("profile", profile.toAbsolutePath().normalize().toString())
+        addProperty("friend", friend); addProperty("relay", relay.orEmpty())
+    }
+    fun worldStartIrohReceive(repository: Path, profile: Path, friend: String? = null): WorldOperationSnapshot = worldRequest("world_start_iroh_receive") {
+        addProperty("repository", repository.toAbsolutePath().normalize().toString()); addProperty("profile", profile.toAbsolutePath().normalize().toString())
+        addProperty("friend", friend.orEmpty())
+    }
+    fun worldStartLocal(operation: WorldLocalOperation): WorldOperationSnapshot = worldRequest("world_start_local") {
+        add("operation", networkJson.toJsonTree(operation))
+    }
+    fun worldApprove(operationId: String, accepted: Boolean): WorldOperationSnapshot = worldRequest("world_approve") {
+        addProperty("operationId", operationId); addProperty("accepted", accepted)
+    }
+    fun worldCancel(operationId: String): WorldOperationSnapshot = worldRequest("world_cancel") {
+        addProperty("operationId", operationId)
+    }
+
+    private fun worldRequest(command: String, build: JsonObject.() -> Unit = {}): WorldOperationSnapshot {
+        val response = requestRaw(command, build)
+        return networkJson.fromJson(response.getAsJsonObject("world"), WorldOperationSnapshot::class.java)
+            ?: throw IOException("Нет состояния передачи мира")
+    }
+    fun chatWatch(after: Long): NetworkChatSnapshot = chatRequest("chat_watch") { addProperty("after", after) }
+    fun chatSend(groupId: String, text: String): NetworkChatSendResult {
+        val response = requestRaw("chat_send") { addProperty("groupId", groupId); addProperty("text", text) }
+        return networkJson.fromJson(response.getAsJsonObject("chatSend"), NetworkChatSendResult::class.java)
+            ?: throw IOException("Нет подтверждения отправки чата")
+    }
+
+    private fun chatRequest(command: String, build: JsonObject.() -> Unit = {}): NetworkChatSnapshot {
+        val response = requestRaw(command, build)
+        return networkJson.fromJson(response.getAsJsonObject("chat"), NetworkChatSnapshot::class.java)
+            ?: throw IOException("Нет состояния чата")
+    }
+    fun groups(operation: String, groupId: String = "", targetId: String = "", name: String = ""): NetworkGroupsSnapshot {
+        val response = requestRaw("groups") {
+            addProperty("operation", operation); addProperty("groupId", groupId)
+            addProperty("targetId", targetId); addProperty("name", name)
+        }
+        return networkJson.fromJson(response.getAsJsonObject("groups"), NetworkGroupsSnapshot::class.java)
+            ?: throw IOException("Нет ответа о группах")
+    }
 
     private fun request(command: String, build: JsonObject.() -> Unit = {}): NetworkSnapshot {
+        val response = requestRaw(command, build)
+        return networkJson.fromJson(response.getAsJsonObject("snapshot"), NetworkSnapshot::class.java)
+            ?: throw IOException("Missing agent state")
+    }
+
+    private fun requestRaw(command: String, build: JsonObject.() -> Unit = {}): JsonObject {
         if (closed) throw IOException("Клиент агента закрыт")
         val endpoint = readPrivateJson(directory.resolve("endpoint.json"), 2048)
         val port = endpoint.number("port").takeIf { it in 1..65535 }?.toInt() ?: throw IOException("Invalid agent endpoint")
@@ -45,13 +110,17 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
         try {
             if (closed) throw IOException("Клиент агента закрыт")
             socket.connect(InetSocketAddress("127.0.0.1", port), 1500)
-            socket.soTimeout = if (command == "probe") 16000 else 12000
+            socket.soTimeout = when (command) {
+                "connect" -> 35000; "groups" -> 45000; "chat_send" -> 30000; "probe" -> 16000
+                "status", "watch" -> 45000
+                else -> 12000
+            }
             writeFrame(DataOutputStream(socket.getOutputStream()), request.toString())
-            val response = jsonObject(readFrame(DataInputStream(socket.getInputStream())))
+            val response = jsonObject(readFrame(DataInputStream(socket.getInputStream()),
+                if (command in setOf("groups", "chat_status", "chat_watch")) GROUP_FRAME_LIMIT else LOCAL_FRAME_LIMIT))
             if (response.number("version") != 1L) throw IOException("Unsupported local API version")
             if (!response.bool("ok")) throw IOException(response.string("error", "Ошибка сетевого агента"))
-            return networkJson.fromJson(response.getAsJsonObject("snapshot"), NetworkSnapshot::class.java)
-                ?: throw IOException("Missing agent state")
+            return response
         } finally { sockets -= socket; socket.close() }
     }
 
@@ -78,10 +147,11 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
                     val windows = System.getProperty("os.name").lowercase().contains("windows")
                     val java = Path.of(System.getProperty("java.home"), "bin", if (windows) "javaw.exe" else "java").toString()
                     val command = mutableListOf(java)
-                    for (key in listOf("enderlink.network.server", "enderlink.network.helper")) {
+                    for (key in listOf("enderlink.network.server", "enderlink.network.coordinator", "enderlink.network.helper", "enderlink.language")) {
                         System.getProperty(key)?.let { command += "-D$key=$it" }
                     }
-                    command += listOf("-cp", System.getProperty("java.class.path"), "org.enderlink.agent.MainKt",
+                    command += listOf("-cp", System.getProperty("enderlink.agent.classpath") ?: System.getProperty("java.class.path"),
+                        "org.enderlink.agent.MainKt",
                         "network-service", "--state", directory.toAbsolutePath().normalize().toString())
                     process = ProcessBuilder(command).redirectOutput(ProcessBuilder.Redirect.DISCARD)
                         .redirectError(ProcessBuilder.Redirect.DISCARD).start()
