@@ -31,6 +31,8 @@ internal object NetworkAgentRuntime {
             val entries = sources.mapIndexed { index, source ->
                 val target = snapshot.resolve("$index-${source.fileName}")
                 if (Files.isDirectory(source)) {
+                    if (snapshot.toRealPath().startsWith(source.toRealPath()))
+                        throw IOException("Каталог агента находится внутри classpath. Укажите отдельный каталог состояния или classpath приложения")
                     privateDirectory(target)
                     Files.walk(source).use { paths -> paths.forEach { path ->
                         val destination = target.resolve(source.relativize(path))
@@ -49,8 +51,10 @@ internal object NetworkAgentRuntime {
             }
             return entries.joinToString(File.pathSeparator)
         } catch (error: Exception) {
-            try { remove(snapshot) } catch (cleanup: IOException) { error.addSuppressed(cleanup) }
-            throw error
+            val failure = if (error is java.io.UncheckedIOException)
+                error.cause ?: IOException("Не удалось скопировать файлы приложения", error) else error
+            try { remove(snapshot) } catch (cleanup: IOException) { failure.addSuppressed(cleanup) }
+            throw failure
         }
     }
 

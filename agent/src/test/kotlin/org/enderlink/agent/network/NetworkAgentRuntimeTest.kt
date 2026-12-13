@@ -2,6 +2,7 @@ package org.enderlink.agent.network
 
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.IOException
 import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
@@ -50,6 +51,31 @@ class NetworkAgentRuntimeTest {
         if (Files.getFileStore(root).supportsFileAttributeView("posix"))
             assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(
                 Files.getPosixFilePermissions(Path.of(snapshot[1]))))
+    }
+
+    @Test
+    fun `classpath containing the agent directory is rejected without recursive copying`() {
+        val source = Files.createDirectory(root.resolve("application"))
+        Files.writeString(source.resolve("resource.txt"), "keep")
+        val state = source.resolve("agent")
+        assertFailsWith<IOException> { NetworkAgentRuntime.prepare(state, source.toString()) }
+        assertEquals("keep", Files.readString(source.resolve("resource.txt")))
+        Files.list(state.resolve("runtime")).use { assertEquals(0L, it.count()) }
+    }
+
+    @Test
+    fun `unreadable class directory reports IOException and removes the incomplete snapshot`() {
+        if (!Files.getFileStore(root).supportsFileAttributeView("posix")) return
+        val source = Files.createDirectory(root.resolve("classes"))
+        val locked = Files.createDirectory(source.resolve("locked"))
+        val permissions = Files.getPosixFilePermissions(locked)
+        try {
+            Files.setPosixFilePermissions(locked, emptySet())
+            if (Files.isReadable(locked)) return // This check needs an ordinary user, not root.
+            val state = root.resolve("agent")
+            assertFailsWith<IOException> { NetworkAgentRuntime.prepare(state, source.toString()) }
+            Files.list(state.resolve("runtime")).use { assertEquals(0L, it.count()) }
+        } finally { Files.setPosixFilePermissions(locked, permissions) }
     }
 
     private fun jar(path: Path, value: String) {
