@@ -8,8 +8,10 @@ import org.enderlink.network.groups.NavigatorConfiguration
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
 import java.io.DataOutputStream
+import java.io.DataInputStream
 import java.io.IOException
 import java.net.Socket
+import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
@@ -23,6 +25,90 @@ import kotlin.test.*
 @Timeout(25)
 class NetworkAgentTest {
     @TempDir lateinit var root: Path
+
+    @Test
+    fun `closed client never starts an agent or creates its state directory`() {
+        val directory = root.resolve("closed-client")
+        val client = NetworkAgentClient(directory)
+        client.close()
+        assertFailsWith<IOException> { client.ensureRunning() }
+        assertFalse(Files.exists(directory))
+    }
+
+    @Test
+    fun `authenticated agent error is reported immediately without starting a second JVM`() {
+        val directory = privateDirectory(root.resolve("failed-agent"))
+        ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { listener ->
+            writePrivateJson(directory.resolve("endpoint.json"), mapOf("version" to 1, "port" to listener.localPort, "token" to "test"))
+            val failure = AtomicReference<Throwable>()
+            val responder = Thread {
+                try { listener.accept().use { socket ->
+                    socket.soTimeout = 3000
+                    readFrame(DataInputStream(socket.getInputStream()))
+                    writeFrame(DataOutputStream(socket.getOutputStream()),
+                        """{"version":1,"ok":false,"error":"ZipFile invalid LOC header (bad signature)"}""")
+                } } catch (error: Throwable) { failure.set(error) }
+            }.apply { isDaemon = true; start() }
+            NetworkAgentClient(directory).use { client ->
+                assertContains(assertFailsWith<IOException> { client.ensureRunning() }.message.orEmpty(), "ZipFile invalid LOC header")
+            }
+            responder.join(3000)
+            failure.get()?.let { throw it }
+            assertFalse(Files.exists(directory.resolve("start.lock")))
+        }
+    }
+
+    @Test
+    fun `shutdown bypasses status and confirms exit of an older agent with a broken snapshot`() {
+        val directory = privateDirectory(root.resolve("old-agent"))
+        ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { listener ->
+            val endpoint = directory.resolve("endpoint.json")
+            writePrivateJson(endpoint, mapOf("version" to 1, "port" to listener.localPort, "token" to "test"))
+            val command = AtomicReference<String>()
+            val failure = AtomicReference<Throwable>()
+            val responder = Thread {
+                try { listener.accept().use { socket ->
+                    socket.soTimeout = 3000
+                    command.set(jsonObject(readFrame(DataInputStream(socket.getInputStream()))).string("command"))
+                    writeFrame(DataOutputStream(socket.getOutputStream()),
+                        """{"version":1,"ok":false,"error":"ZipFile invalid LOC header (bad signature)"}""")
+                    Files.delete(endpoint)
+                } } catch (error: Throwable) { failure.set(error) }
+            }.apply { isDaemon = true; start() }
+            NetworkCommand.execute(arrayOf("shutdown", "--state", directory.toString()))
+            responder.join(3000)
+            failure.get()?.let { throw it }
+            assertEquals("shutdown", command.get())
+            assertFalse(Files.exists(endpoint))
+            assertFalse(Files.exists(directory.resolve("start.lock")))
+        }
+    }
+
+    @Test
+    fun `agent with private JVM classpath finds the native helper in its original installation`() {
+        val property = "enderlink.network.installation"
+        val before = System.getProperty(property)
+        val installation = Files.createDirectory(root.resolve("installation"))
+        val windows = System.getProperty("os.name").lowercase().contains("windows")
+        val platform = if (windows) "windows-amd64" else "linux-amd64"
+        val helper = Files.createDirectories(installation.resolve("network-helper/$platform"))
+            .resolve(if (windows) "enderlink-network.exe" else "enderlink-network")
+        Files.writeString(helper, "test helper path")
+        try {
+            System.setProperty(property, installation.toString())
+            val captured = AtomicReference<Path>()
+            NetworkService(root.resolve("runtime-agent"), "https://server.example", { launch ->
+                captured.set(launch.executable)
+                fake(launch, "normal")
+            }).use { service ->
+                service.connect()
+                await(service) { it.state == "READY" }
+                assertEquals(helper, captured.get())
+            }
+        } finally {
+            if (before == null) System.clearProperty(property) else System.setProperty(property, before)
+        }
+    }
 
     @Test
     fun `automatic connection waits for accepted group then starts after creation`() {

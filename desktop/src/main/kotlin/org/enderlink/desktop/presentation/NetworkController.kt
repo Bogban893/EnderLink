@@ -48,7 +48,7 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
                     SwingUtilities.invokeLater { if (!closed) accept(snapshot) }
                 } catch (e: IOException) {
                     if (!closed) {
-                        SwingUtilities.invokeLater { if (!closed) { view.setBusy(false); view.showError(messages.text("vpn.agentUnavailable")) } }
+                        SwingUtilities.invokeLater { if (!closed) { view.setBusy(false); view.showError(agentFailureMessage(e)) } }
                         try { Thread.sleep(1000) } catch (_: InterruptedException) { return@Thread }
                     }
                 } catch (_: InterruptedException) {
@@ -253,4 +253,11 @@ internal class NetworkController(private val view: NetworkScreen, private val pa
     override fun close() {
         closed = true; client.close(); watchThread?.interrupt(); worldThread?.interrupt(); commands.shutdownNow()
     }
+}
+
+/** Preserve the actual startup/API error; a healthy connection and a failed agent need different recovery. */
+internal fun agentFailureMessage(error: IOException): String {
+    val detail = (error.message?.takeIf(String::isNotBlank) ?: error.javaClass.simpleName).take(500)
+    val archiveFailure = detail.contains("ZipFile", ignoreCase = true) || detail.contains("zip END header", ignoreCase = true)
+    return messages.text(if (archiveFailure) "vpn.agentFilesChanged" else "vpn.agentUnavailableDetail", detail)
 }

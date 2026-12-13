@@ -91,7 +91,13 @@ class NetworkAgentServer(
                 if (request.number("version") != 1L || !MessageDigest.isEqual(request.string("token").toByteArray(), token.toByteArray())) return
                 val response = JsonObject().apply { addProperty("version", 1) }
                 try {
-                    if (request.string("command") in setOf("groups", "password_groups")) {
+                    if (request.string("command") == "shutdown") {
+                        shutdown = true
+                        response.addProperty("ok", true)
+                        response.addProperty("shutdownRequested", true)
+                        // Keep the legacy snapshot when available, but a broken status must not prevent recovery.
+                        try { response.add("snapshot", networkJson.toJsonTree(service.snapshot())) } catch (_: IOException) { }
+                    } else if (request.string("command") in setOf("groups", "password_groups")) {
                         val operation = GroupRequest.Operation.entries.firstOrNull { it.name.equals(request.string("operation"), true) }
                             ?: throw IOException("Неизвестная операция групп")
                         val groups = service.groups(operation, request.string("groupId"), request.string("targetId"), request.string("name"),
@@ -159,7 +165,6 @@ class NetworkAgentServer(
                             "connect" -> service.connect()
                             "disconnect" -> service.disconnect()
                             "probe" -> service.probe(request.string("peer"))
-                            "shutdown" -> { shutdown = true; service.snapshot() }
                             else -> throw IOException("Неизвестная команда локального API")
                         }
                         response.addProperty("ok", true)

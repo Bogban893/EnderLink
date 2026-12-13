@@ -29,15 +29,15 @@ data class NetworkSettings(
 object NetworkDefaults {
     fun directory(): Path = System.getProperty("enderlink.network.agent.state")?.let(Path::of)
         ?: Path.of(System.getProperty("user.home"), ".enderlink", "network-agent")
-    private fun properties(): Properties = Properties().apply {
+    private val packagedProperties: Properties by lazy { Properties().apply {
         NetworkDefaults::class.java.getResourceAsStream("/enderlink-network.properties")?.use(::load)
-    }
+    } }
     fun server(): String {
-        return (System.getProperty("enderlink.network.server") ?: properties().getProperty("server", ""))
+        return (System.getProperty("enderlink.network.server") ?: packagedProperties.getProperty("server", ""))
             .trim().takeIf(String::isNotEmpty)?.let(::normalizeNetworkServer).orEmpty()
     }
     fun coordinator(): String = (System.getProperty("enderlink.network.coordinator")
-        ?: properties().getProperty("coordinator", ""))
+        ?: packagedProperties.getProperty("coordinator", ""))
         .trim().takeIf(String::isNotEmpty)?.let(::normalizeCoordinatorUrl).orEmpty()
 }
 

@@ -547,12 +547,14 @@ class NetworkService private constructor(
             val octets = ip.split('.').map { it.toIntOrNull() ?: return false }
             return octets.size == 4 && octets[0] == 100 && octets[1] in 64..127 && octets.all { it in 0..255 }
         }
+        internal fun installationDirectory(): Path? = System.getProperty("enderlink.network.installation")?.let(Path::of)
+            ?: runCatching { Path.of(NetworkService::class.java.protectionDomain.codeSource.location.toURI()).parent.parent }.getOrNull()
+
         private fun findHelper(configured: String): Path {
             val windows = System.getProperty("os.name").lowercase().contains("windows")
             val name = if (windows) "enderlink-network.exe" else "enderlink-network"
             val platform = if (windows) "windows-amd64" else "linux-amd64"
-            val installed = runCatching { Path.of(NetworkService::class.java.protectionDomain.codeSource.location.toURI()).parent.parent }
-                .getOrNull()?.resolve("network-helper")?.resolve(platform)?.resolve(name)
+            val installed = installationDirectory()?.resolve("network-helper")?.resolve(platform)?.resolve(name)
             val candidates = if (configured.isNotBlank()) listOf(Path.of(configured)) else listOfNotNull(
                 System.getProperty("enderlink.network.helper")?.let(Path::of),
                 System.getenv("ENDERLINK_NETWORK_HELPER")?.let(Path::of),

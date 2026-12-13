@@ -33,7 +33,19 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
     fun disconnect() = request("disconnect")
     fun probe(peer: String) = request("probe") { addProperty("peer", peer) }
     fun importConfig(path: Path) = request("import_config") { addProperty("path", path.toAbsolutePath().normalize().toString()) }
-    fun shutdown() = request("shutdown")
+    /** Stops an existing agent without requiring a healthy status; waits for endpoint removal. */
+    fun shutdown() {
+        val failure = try { requestRaw("shutdown"); null } catch (error: AgentResponseException) { error }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(35)
+        while (Files.exists(directory.resolve("endpoint.json")) || !agentLockFree()) {
+            if (System.nanoTime() >= deadline)
+                throw IOException("Агент не подтвердил остановку. Закройте Desktop и повторите команду", failure)
+            try { Thread.sleep(50) } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw java.io.InterruptedIOException("Ожидание остановки агента прервано").apply { initCause(error) }
+            }
+        }
+    }
     fun chatStatus(): NetworkChatSnapshot = chatRequest("chat_status")
     fun worldStatus(): WorldOperationSnapshot = worldRequest("world_status")
     fun worldWatch(after: Long): WorldOperationSnapshot = worldRequest("world_watch") { addProperty("after", after) }
@@ -127,14 +139,15 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
             val response = jsonObject(readFrame(DataInputStream(socket.getInputStream()),
                 if (command in setOf("groups", "password_groups", "chat_status", "chat_watch")) GROUP_FRAME_LIMIT else LOCAL_FRAME_LIMIT))
             if (response.number("version") != 1L) throw IOException("Unsupported local API version")
-            if (!response.bool("ok")) throw IOException(response.string("error", "Ошибка сетевого агента"))
+            if (!response.bool("ok")) throw AgentResponseException(response.string("error", "Ошибка сетевого агента"))
             return response
         } finally { sockets -= socket; socket.close() }
     }
 
     /** Starts a separate ordinary-user JVM once; returns only after its API responds. */
     fun ensureRunning(): NetworkSnapshot {
-        runCatching { status() }.getOrNull()?.let { return it }
+        if (closed) throw IOException("Клиент агента закрыт")
+        availableStatus()?.let { return it }
         privateDirectory(directory)
         FileChannel.open(directory.resolve("start.lock"), CREATE, WRITE).use { channel ->
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
@@ -145,28 +158,31 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
             }
             val acquired = lock ?: throw IOException("Истекло время ожидания запуска агента")
             acquired.use {
-                runCatching { status() }.getOrNull()?.let { return it }
-                val ownerChannel = FileChannel.open(directory.resolve("agent.lock"), CREATE, WRITE)
-                val free = ownerChannel.use {
-                    try { it.tryLock()?.use { true } ?: false } catch (_: OverlappingFileLockException) { false }
-                }
+                availableStatus()?.let { return it }
+                val free = agentLockFree()
                 var process: Process? = null
                 if (free) {
+                    val classpath = NetworkAgentRuntime.prepare(directory,
+                        System.getProperty("enderlink.agent.classpath") ?: System.getProperty("java.class.path"))
+                    if (closed) throw IOException("Клиент агента закрыт")
                     val windows = System.getProperty("os.name").lowercase().contains("windows")
                     val java = Path.of(System.getProperty("java.home"), "bin", if (windows) "javaw.exe" else "java").toString()
                     val command = mutableListOf(java)
+                    // The JVM classpath is private; the native helper remains in the original distribution.
+                    NetworkService.installationDirectory()?.let { command += "-Denderlink.network.installation=$it" }
                     for (key in listOf("enderlink.network.server", "enderlink.network.coordinator", "enderlink.network.helper", "enderlink.language")) {
                         System.getProperty(key)?.let { command += "-D$key=$it" }
                     }
-                    command += listOf("-cp", System.getProperty("enderlink.agent.classpath") ?: System.getProperty("java.class.path"),
+                    command += listOf("-cp", classpath,
                         "org.enderlink.agent.MainKt",
                         "network-service", "--state", directory.toAbsolutePath().normalize().toString())
                     process = ProcessBuilder(command).redirectOutput(ProcessBuilder.Redirect.DISCARD)
                         .redirectError(ProcessBuilder.Redirect.DISCARD).start()
                     process.outputStream.close()
                 }
-                while (System.nanoTime() < deadline) {
-                    runCatching { status() }.getOrNull()?.let { return it }
+                val startupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+                while (System.nanoTime() < startupDeadline) {
+                    availableStatus()?.let { return it }
                     if (process != null && !process.isAlive) throw IOException("Сетевой агент не запустился. Проверьте права и settings.json в $directory")
                     Thread.sleep(100)
                 }
@@ -175,5 +191,16 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
         }
     }
 
+    /** An authenticated error is a reachable agent's failure, not a reason to start another process. */
+    private fun availableStatus(): NetworkSnapshot? = try { status() }
+        catch (error: AgentResponseException) { throw error }
+        catch (error: IOException) { if (closed) throw error else null }
+
+    private fun agentLockFree(): Boolean = FileChannel.open(directory.resolve("agent.lock"), CREATE, WRITE).use { channel ->
+        try { channel.tryLock()?.use { true } ?: false } catch (_: OverlappingFileLockException) { false }
+    }
+
     override fun close() { closed = true; sockets.forEach { runCatching { it.close() } } }
 }
+
+private class AgentResponseException(message: String) : IOException(message)

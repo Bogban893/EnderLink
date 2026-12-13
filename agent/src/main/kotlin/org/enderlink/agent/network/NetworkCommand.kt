@@ -47,6 +47,11 @@ shutdown останавливает общий агент и сеть для в�
         require(options.keys.all { it in allowed }) { "Неизвестный параметр\n$HELP" }
         val directory = options["--state"]?.let(Path::of)?.toAbsolutePath()?.normalize() ?: NetworkDefaults.directory()
         NetworkAgentClient(directory).use { client ->
+            if (args[0] == "shutdown") {
+                client.shutdown()
+                println("""{"stopped":true}""")
+                return
+            }
             val initial = client.ensureRunning()
             if (args[0] == "groups") {
                 val action = requireNotNull(options["--action"]) { "Укажите --action" }.lowercase()
@@ -115,7 +120,6 @@ shutdown останавливает общий агент и сеть для в�
                 "connect" -> client.connect()
                 "disconnect" -> client.disconnect()
                 "probe" -> client.probe(requireNotNull(options["--peer"]) { "Укажите --peer" })
-                "shutdown" -> client.shutdown()
                 "configure" -> {
                     val settings = initial.settings
                     val auto = options["--auto-connect"]?.let { it.toBooleanStrictOrNull() ?: throw IOException("--auto-connect: true или false") }
