@@ -7,6 +7,8 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Properties
 import java.util.UUID
+import org.enderlink.network.groups.NavigatorConfiguration
+import org.enderlink.network.groups.NavigatorProtocol
 
 data class NetworkSettings(
     val useDefaultServer: Boolean = true,
@@ -91,11 +93,25 @@ internal class NetworkSettingsStore(private val directory: Path, private val def
         return current()
     }
 
+    /** Commit discovery and server selection together; existing VPN registrations remain keyed by control URL. */
+    fun selectNavigator(address: String, config: NavigatorConfiguration, caFile: String): NetworkSettings {
+        NavigatorProtocol.encode(config)
+        val navigator = normalizeCoordinatorUrl(address)
+        val server = normalizeNetworkServer(config.controlUrl)
+        val before = data.deepCopy()
+        try {
+            data.addProperty("useDefaultServer", server == defaultServer && navigator == NetworkDefaults.coordinator())
+            data.addProperty("customServer", server)
+            val selected = current()
+            return configure(selected.copy(coordinatorUrl = navigator, tlsCaFile = caFile, ipv4Prefix = config.ipv4Prefix))
+        } catch (error: Exception) { data = before; throw error }
+    }
+
     fun configure(settings: NetworkSettings): NetworkSettings {
         val current = current()
         if (settings.selectedServer != current.selectedServer) throw IOException("Сервер изменился; обновите настройки перед сохранением")
         if (!Regex("[a-zA-Z0-9][a-zA-Z0-9-]{0,62}").matches(settings.hostname)) throw IOException("Имя компьютера: 1–63 латинских буквы, цифры и дефис")
-        if (!validPrefix(settings.ipv4Prefix))
+        if (!NavigatorProtocol.validPrefix(settings.ipv4Prefix))
             throw IOException("Укажите подсеть /16–/30 внутри 100.64.0.0/10, совпадающую с Headscale")
         val coordinatorUrl = settings.coordinatorUrl.takeIf(String::isNotBlank)?.let(::normalizeCoordinatorUrl).orEmpty()
         for (path in listOf(settings.helperExecutable, settings.authKeyFile, settings.tlsCaFile)) {
@@ -148,15 +164,4 @@ internal class NetworkSettingsStore(private val directory: Path, private val def
     }
     private fun serverId(server: String) = MessageDigest.getInstance("SHA-256").digest(server.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    private fun validPrefix(prefix: String): Boolean {
-        val parts = prefix.split('/')
-        if (parts.size != 2) return false
-        val bits = parts[1].toIntOrNull()?.takeIf { it in 16..30 } ?: return false
-        val octets = parts[0].split('.').map { part ->
-            part.toIntOrNull()?.takeIf { it in 0..255 && it.toString() == part } ?: return false
-        }
-        if (octets.size != 4 || octets[0] != 100 || octets[1] !in 64..127) return false
-        val ip = octets.fold(0L) { acc, octet -> (acc shl 8) or octet.toLong() }
-        return ip and ((1L shl (32 - bits)) - 1) == 0L
-    }
 }

@@ -25,6 +25,9 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
     fun selectServer(useDefault: Boolean, address: String = "") = request("select_server") {
         addProperty("useDefault", useDefault); addProperty("address", address)
     }
+    fun selectNavigator(address: String, caFile: String = "") = request("select_navigator") {
+        addProperty("address", address); addProperty("caFile", caFile)
+    }
     fun configure(settings: NetworkSettings) = request("configure") { add("settings", networkJson.toJsonTree(settings)) }
     fun connect() = request("connect")
     fun disconnect() = request("disconnect")
@@ -82,10 +85,14 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
         return networkJson.fromJson(response.getAsJsonObject("chat"), NetworkChatSnapshot::class.java)
             ?: throw IOException("Нет состояния чата")
     }
-    fun groups(operation: String, groupId: String = "", targetId: String = "", name: String = ""): NetworkGroupsSnapshot {
-        val response = requestRaw("groups") {
+    fun groups(operation: String, groupId: String = "", targetId: String = "", name: String = "",
+               password: String = ""): NetworkGroupsSnapshot {
+        // A separate command prevents an old agent from silently creating an invitation-only group.
+        val command = if (password.isNotEmpty() || operation.equals("join", true)) "password_groups" else "groups"
+        val response = requestRaw(command) {
             addProperty("operation", operation); addProperty("groupId", groupId)
             addProperty("targetId", targetId); addProperty("name", name)
+            addProperty("password", password)
         }
         return networkJson.fromJson(response.getAsJsonObject("groups"), NetworkGroupsSnapshot::class.java)
             ?: throw IOException("Нет ответа о группах")
@@ -111,13 +118,14 @@ class NetworkAgentClient(private val directory: Path = NetworkDefaults.directory
             if (closed) throw IOException("Клиент агента закрыт")
             socket.connect(InetSocketAddress("127.0.0.1", port), 1500)
             socket.soTimeout = when (command) {
-                "connect" -> 35000; "groups" -> 45000; "chat_send" -> 30000; "probe" -> 16000
+                "connect" -> 35000; "groups", "password_groups" -> 45000; "chat_send" -> 30000; "probe" -> 16000
+                "select_navigator" -> 15000
                 "status", "watch" -> 45000
                 else -> 12000
             }
             writeFrame(DataOutputStream(socket.getOutputStream()), request.toString())
             val response = jsonObject(readFrame(DataInputStream(socket.getInputStream()),
-                if (command in setOf("groups", "chat_status", "chat_watch")) GROUP_FRAME_LIMIT else LOCAL_FRAME_LIMIT))
+                if (command in setOf("groups", "password_groups", "chat_status", "chat_watch")) GROUP_FRAME_LIMIT else LOCAL_FRAME_LIMIT))
             if (response.number("version") != 1L) throw IOException("Unsupported local API version")
             if (!response.bool("ok")) throw IOException(response.string("error", "Ошибка сетевого агента"))
             return response

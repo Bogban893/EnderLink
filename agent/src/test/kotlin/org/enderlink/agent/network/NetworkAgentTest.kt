@@ -4,6 +4,7 @@ import org.enderlink.agent.FakeNetworkHelper
 import org.enderlink.agent.FakeNetworkProbe
 import org.enderlink.coordinator.CoordinatorService
 import org.enderlink.network.iroh.IrohProfile
+import org.enderlink.network.groups.NavigatorConfiguration
 import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.io.TempDir
 import java.io.DataOutputStream
@@ -54,8 +55,9 @@ class NetworkAgentTest {
     }
 
     @Test
-    fun `two local API clients manage signed membership through one coordinator`() {
-        CoordinatorService.open(groupsPath = root.resolve("groups.db")).use { coordinator ->
+    fun `two local API clients discover one navigator and join a password network`() {
+        CoordinatorService.open(groupsPath = root.resolve("groups.db"),
+            configuration = NavigatorConfiguration("https://server.example")).use { coordinator ->
             coordinator.start()
             val url = "http://127.0.0.1:${coordinator.port}"
             val firstDir = root.resolve("first-agent")
@@ -72,14 +74,15 @@ class NetworkAgentTest {
                     try {
                         NetworkAgentClient(firstDir).use { first ->
                             NetworkAgentClient(secondDir).use { second ->
-                                first.configure(first.status().settings.copy(coordinatorUrl = url))
-                                second.configure(second.status().settings.copy(coordinatorUrl = url))
-                                val created = first.groups("create", name = "Friends")
+                                assertEquals("https://server.example", first.selectNavigator(url).settings.selectedServer)
+                                assertEquals(url, second.selectNavigator(url).settings.coordinatorUrl)
+                                val created = first.groups("create", name = "Friends", password = "secret")
                                 val groupId = created.result.groups.single().id
-                                val friendId = second.groups("list").ownId
-                                first.groups("invite", groupId, friendId)
-                                assertFalse(second.groups("list").result.groups.single().accepted)
-                                second.groups("accept", groupId)
+                                assertFailsWith<IOException> { second.groups("join", groupId, password = "wrong") }
+                                assertTrue(second.groups("list").result.groups.isEmpty())
+                                val joined = second.groups("join", groupId, password = "secret")
+                                assertTrue(joined.result.groups.single().accepted)
+                                val friendId = joined.ownId
                                 assertContains(first.groups("list").result.allowedPeers, friendId)
                                 second.chatStatus() // Start one background receiver for all local clients.
                                 var delivered: NetworkChatSendResult? = null
@@ -99,6 +102,7 @@ class NetworkAgentTest {
                                 }
                                 first.groups("revoke", groupId, friendId)
                                 assertTrue(second.groups("list").result.groups.isEmpty())
+                                assertFailsWith<IOException> { second.groups("join", groupId, password = "secret") }
                                 assertFailsWith<IOException> { second.groups("invite", groupId, created.ownId) }
                             }
                         }
@@ -106,6 +110,30 @@ class NetworkAgentTest {
                         firstServer.close(); secondServer.close()
                         firstThread.join(2000); secondThread.join(2000)
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `navigator failures keep selected settings and existing registrations`() {
+        val config = NavigatorConfiguration("https://first.example")
+        CoordinatorService.open(configuration = config).use { navigator ->
+            CoordinatorService.open().use { legacy ->
+                navigator.start(); legacy.start()
+                NetworkService(root.resolve("navigator"), "https://default.example") { throw IOException("No helper") }.use { service ->
+                    val url = "http://127.0.0.1:${navigator.port}"
+                    val selected = service.selectNavigator(url).settings
+                    val state = Files.createDirectories(Path.of(selected.stateDirectory))
+                    Files.writeString(state.resolve("identity"), "keep registration")
+                    val before = service.snapshot()
+                    assertFailsWith<IOException> { service.selectNavigator("http://127.0.0.1:${legacy.port}") }
+                    assertEquals(before, service.snapshot())
+                    assertEquals(state.toString(), service.selectNavigator(url).settings.stateDirectory)
+                    assertEquals("keep registration", Files.readString(state.resolve("identity")))
+                    val restored = NetworkSettingsStore(root.resolve("navigator"), "https://default.example").current()
+                    assertEquals(url, restored.coordinatorUrl)
+                    assertEquals(config.controlUrl, restored.selectedServer)
                 }
             }
         }

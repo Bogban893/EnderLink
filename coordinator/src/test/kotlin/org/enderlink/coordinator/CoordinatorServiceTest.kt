@@ -14,6 +14,8 @@ import org.enderlink.network.groups.GroupRequest
 import org.enderlink.network.groups.EnrollmentClient
 import org.enderlink.network.groups.EnrollmentProtocol
 import org.enderlink.network.groups.EnrollmentRequest
+import org.enderlink.network.groups.NavigatorConfiguration
+import org.enderlink.network.groups.NavigatorClient
 import org.enderlink.network.iroh.IrohProfile
 import org.junit.jupiter.api.io.TempDir
 import java.net.URI
@@ -33,6 +35,27 @@ import java.io.IOException
 
 class CoordinatorServiceTest {
     @TempDir lateinit var root: Path
+
+    @Test
+    fun `navigator publishes only configured public connection parameters`() {
+        val config = NavigatorConfiguration("https://network.example", "100.100.0.0/16")
+        CoordinatorService.open(configuration = config).use { service ->
+            service.start()
+            val base = URI("http://127.0.0.1:${service.port}/")
+            HttpClient.newHttpClient().use { http ->
+                assertEquals(config, NavigatorClient(base, http).configuration())
+                val response = http.send(HttpRequest.newBuilder(base.resolve("network-config"))
+                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.discarding())
+                assertEquals(405, response.statusCode())
+            }
+        }
+        CoordinatorService.open().use { service ->
+            service.start()
+            HttpClient.newHttpClient().use { http ->
+                assertFailsWith<IOException> { NavigatorClient(URI("http://127.0.0.1:${service.port}/"), http).configuration() }
+            }
+        }
+    }
 
     @Test
     fun `password join grants membership and enrollment while wrong passwords and guesses fail`() {

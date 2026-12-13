@@ -21,7 +21,11 @@ TCP 80/443, UDP 3478. Домашний «белый IP» не нужен, есл
 3. Скопируйте `config.yaml.template` в `config.yaml`, замените `NETWORK_DOMAIN`
    на имя Headscale. Скопируйте `Caddyfile.template` в Caddyfile, замените
    `NETWORK_DOMAIN` и `COORDINATOR_DOMAIN`. Параметр `server_url` должен совпасть
-   с первым именем. Создайте `state` с доступом только администратора.
+   с первым именем. В `compose.yaml` замените `NETWORK_DOMAIN` в
+   `ENDERLINK_NETWORK_CONTROL_URL`; `ENDERLINK_NETWORK_IPV4_PREFIX` должен совпадать
+   с подсетью Headscale. Координатор отдаёт эти параметры через `/network-config`,
+   поэтому пользователю достаточно адреса `COORDINATOR_DOMAIN` в поле навигатора.
+   Создайте `state` с доступом только администратора.
 4. В `/srv/enderlink` запустите `docker compose config`, затем
    `docker compose up -d`. Дождитесь `healthy` у Headscale и запуска
    координатора. Координатор при старте публикует закрытую политику групп.
@@ -31,6 +35,8 @@ TCP 80/443, UDP 3478. Домашний «белый IP» не нужен, есл
    reverse proxy/сетевого фильтра; лимиты внутри координатора дополняют его.
 5. Проверьте с внешней сети HTTPS для обоих доменов, `/health` координатора,
    `docker compose ps`, срок TLS-сертификатов, UDP 3478 и реальный маршрут клиента.
+   Проверьте настройку клиента командой `cli network navigator --address COORDINATOR_DOMAIN`:
+   она должна получить правильные адрес Headscale и подсеть без ручного ввода.
    `/health` проверяет только HTTP-процесс. При недоступном UDP должен быть
    проверен фактический DERP-маршрут, а не только открытый порт 443.
 

@@ -1,6 +1,7 @@
 package org.enderlink.coordinator
 
 import java.nio.file.Path
+import org.enderlink.network.groups.NavigatorConfiguration
 
 /** Run behind an HTTPS reverse proxy; the service itself listens on loopback only. */
 fun main(args: Array<String>) {
@@ -26,8 +27,12 @@ fun main(args: Array<String>) {
         HeadscaleCliPolicyPublisher(headscaleBinary, Path.of(headscaleConfig)) else null
     val enrollmentProvider = if (headscaleBinary != null && headscaleConfig != null)
         HeadscaleCliEnrollmentProvider(headscaleBinary, Path.of(headscaleConfig)) else null
+    val configuration = System.getenv("ENDERLINK_NETWORK_CONTROL_URL")?.let { address ->
+        require(policyPublisher != null) { "Навигатор требует действующую публикацию ACL и регистрацию Headscale" }
+        NavigatorConfiguration(address, System.getenv("ENDERLINK_NETWORK_IPV4_PREFIX") ?: "100.120.0.0/24")
+    }
     CoordinatorService.open(port = port, groupsPath = groupsPath, policyPublisher = policyPublisher,
-        enrollmentProvider = enrollmentProvider).use { service ->
+        enrollmentProvider = enrollmentProvider, configuration = configuration).use { service ->
         service.start()
         println("EnderLink coordinator listening on 127.0.0.1:${service.port}")
         Thread.currentThread().join()

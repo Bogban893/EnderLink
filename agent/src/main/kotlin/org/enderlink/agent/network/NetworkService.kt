@@ -4,6 +4,7 @@ import org.enderlink.network.groups.EnrollmentClient
 import org.enderlink.network.groups.GroupRequest
 import org.enderlink.network.groups.GroupChatSigner
 import org.enderlink.network.groups.CoordinatorTls
+import org.enderlink.network.groups.NavigatorClient
 import org.enderlink.network.iroh.IrohProfile
 import org.enderlink.network.iroh.canonicalEnderLinkId
 import java.io.Closeable
@@ -131,12 +132,12 @@ class NetworkService private constructor(
     }
 
     fun groups(operation: GroupRequest.Operation, groupId: String = "", targetId: String = "",
-               name: String = ""): NetworkGroupsSnapshot {
+               name: String = "", password: String = ""): NetworkGroupsSnapshot {
         val settings = synchronized(mutex) {
             if (closed) throw IOException("Агент остановлен")
             store.current()
         }
-        return groups.execute(settings.coordinatorUrl, settings.tlsCaFile, operation, groupId, targetId, name)
+        return groups.execute(settings.coordinatorUrl, settings.tlsCaFile, operation, groupId, targetId, name, password)
     }
     private fun snapshotLocked() = NetworkSnapshot(sequence, state, ip, peers, error, store.current(), running != null, instanceId, lastProbe, routes, peerIdentities, lanDiscoveryError)
     private fun changed() { sequence++; mutex.notifyAll() }
@@ -158,6 +159,21 @@ class NetworkService private constructor(
         chat.selectServer(store.current().coordinatorUrl, store.current().tlsCaFile)
         state = "DISCONNECTED"; error = ""; changed()
         snapshotLocked()
+    }
+
+    fun selectNavigator(address: String, caFile: String = ""): NetworkSnapshot {
+        val selected = normalizeCoordinatorUrl(address.ifBlank { NetworkDefaults.coordinator() })
+        val before = synchronized(mutex) { requireIdle(); store.current() }
+        val config = CoordinatorTls.client(caFile).use { NavigatorClient(URI(selected), it).configuration() }
+        return synchronized(mutex) {
+            requireIdle()
+            if (store.current() != before) throw IOException("Настройки сети изменились; повторите выбор навигатора")
+            store.selectNavigator(selected, config, caFile)
+            retryAtNanos = 0L; recoveryAttempts = 0
+            chat.selectServer(store.current().coordinatorUrl, store.current().tlsCaFile)
+            state = "DISCONNECTED"; error = ""; changed()
+            snapshotLocked()
+        }
     }
 
     fun configure(settings: NetworkSettings): NetworkSnapshot = synchronized(mutex) {

@@ -91,13 +91,14 @@ class NetworkAgentServer(
                 if (request.number("version") != 1L || !MessageDigest.isEqual(request.string("token").toByteArray(), token.toByteArray())) return
                 val response = JsonObject().apply { addProperty("version", 1) }
                 try {
-                    if (request.string("command") == "groups") {
+                    if (request.string("command") in setOf("groups", "password_groups")) {
                         val operation = GroupRequest.Operation.entries.firstOrNull { it.name.equals(request.string("operation"), true) }
                             ?: throw IOException("Неизвестная операция групп")
-                        val groups = service.groups(operation, request.string("groupId"), request.string("targetId"), request.string("name"))
+                        val groups = service.groups(operation, request.string("groupId"), request.string("targetId"), request.string("name"),
+                            request.string("password"))
                         response.addProperty("ok", true)
                         response.add("groups", networkJson.toJsonTree(groups))
-                        if (operation in setOf(GroupRequest.Operation.CREATE, GroupRequest.Operation.ACCEPT))
+                        if (operation in setOf(GroupRequest.Operation.CREATE, GroupRequest.Operation.ACCEPT, GroupRequest.Operation.JOIN))
                             connectAutomatically(groups.result.groups.any { it.accepted })
                     } else if (request.string("command") in setOf("chat_status", "chat_watch", "chat_send")) {
                         when (request.string("command")) {
@@ -151,6 +152,7 @@ class NetworkAgentServer(
                             "status" -> service.snapshot()
                             "watch" -> service.watch(request.number("after", -1))
                             "select_server" -> service.selectServer(request.bool("useDefault", true), request.string("address"))
+                            "select_navigator" -> service.selectNavigator(request.string("address"), request.string("caFile"))
                             "configure" -> service.configure(networkJson.fromJson(request.getAsJsonObject("settings"), NetworkSettings::class.java)
                                 ?: throw IOException("Укажите настройки сети"))
                             "import_config" -> service.importConfig(Path.of(request.string("path")))
@@ -168,7 +170,7 @@ class NetworkAgentServer(
                     response.addProperty("error", if (e is IOException) e.message else "Некорректные настройки или запрос")
                 }
                 writeFrame(DataOutputStream(socket.getOutputStream()), response.toString(),
-                    if (request.string("command") in setOf("groups", "chat_status", "chat_watch")) GROUP_FRAME_LIMIT else LOCAL_FRAME_LIMIT)
+                    if (request.string("command") in setOf("groups", "password_groups", "chat_status", "chat_watch")) GROUP_FRAME_LIMIT else LOCAL_FRAME_LIMIT)
             }
         } catch (_: IOException) { /* A disconnected or unauthenticated client does not own the session. */ }
         catch (_: RuntimeException) { /* Reject malformed JSON without echoing credentials. */ }

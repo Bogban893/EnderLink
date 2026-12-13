@@ -28,6 +28,8 @@ services:
       ENDERLINK_COORDINATOR_GROUPS_FILE: /var/lib/headscale/groups.dat
       ENDERLINK_HEADSCALE_BINARY: /usr/local/bin/headscale
       ENDERLINK_HEADSCALE_CONFIG: /etc/headscale/config.yaml
+      ENDERLINK_NETWORK_CONTROL_URL: https://NETWORK_DOMAIN
+      ENDERLINK_NETWORK_IPV4_PREFIX: 100.120.0.0/24
     volumes:
       - ./config.yaml:/etc/headscale/config.yaml:ro
       - ./state:/var/lib/headscale

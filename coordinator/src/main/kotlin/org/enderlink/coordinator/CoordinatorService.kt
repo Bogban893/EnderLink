@@ -14,6 +14,8 @@ import org.enderlink.network.groups.GroupView
 import org.enderlink.network.groups.EnrollmentProtocol
 import org.enderlink.network.groups.GroupChatProtocol
 import org.enderlink.network.groups.GroupChatRequest
+import org.enderlink.network.groups.NavigatorConfiguration
+import org.enderlink.network.groups.NavigatorProtocol
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.file.Path
@@ -29,6 +31,7 @@ class CoordinatorService private constructor(
     private val now: () -> Long,
     private val groups: GroupDirectory?,
     private val enrollmentProvider: EnrollmentProvider?,
+    configuration: NavigatorConfiguration?,
 ) : AutoCloseable {
     private val random = SecureRandom()
     private val challenges = ConcurrentHashMap<String, Long>()
@@ -46,6 +49,13 @@ class CoordinatorService private constructor(
 
     init {
         server.executor = workers
+        if (configuration != null) {
+            val encoded = NavigatorProtocol.encode(configuration)
+            server.createContext("/network-config") { exchange -> handle(exchange) {
+                requireMethod(exchange, "GET")
+                reply(exchange, 200, encoded)
+            } }
+        }
         server.createContext("/health") { exchange -> handle(exchange) {
             requireMethod(exchange, "GET")
             reply(exchange, 200, "ok".toByteArray(Charsets.UTF_8))
@@ -224,7 +234,7 @@ class CoordinatorService private constructor(
 
     private fun handle(exchange: HttpExchange, action: () -> Unit) {
         try {
-            if (exchange.requestURI.rawQuery != null || exchange.requestURI.path !in setOf("/health", "/challenge", "/register", "/lookup", "/groups", "/enroll", "/chat"))
+            if (exchange.requestURI.rawQuery != null || exchange.requestURI.path !in setOf("/health", "/network-config", "/challenge", "/register", "/lookup", "/groups", "/enroll", "/chat"))
                 throw ServiceError(404, "Не найдено")
             action()
         } catch (error: ServiceError) { reply(exchange, error.status, error.message.toByteArray(Charsets.UTF_8)) }
@@ -253,15 +263,17 @@ class CoordinatorService private constructor(
     companion object {
         fun open(host: String = "127.0.0.1", port: Int = 0, now: () -> Long = System::currentTimeMillis,
                  groupsPath: Path? = null, policyPublisher: GroupPolicyPublisher? = null,
-                 enrollmentProvider: EnrollmentProvider? = null): CoordinatorService {
+                 enrollmentProvider: EnrollmentProvider? = null,
+                 configuration: NavigatorConfiguration? = null): CoordinatorService {
             require(port in 0..65535)
             require(enrollmentProvider == null || groupsPath != null && policyPublisher != null) {
                 "Регистрация требует группы и действующую публикацию правил Headscale"
             }
+            configuration?.let { NavigatorProtocol.encode(it) }
             val groups = groupsPath?.let { GroupDirectory(it, policyPublisher) }
             try {
                 val server = HttpServer.create(InetSocketAddress(host, port), 32)
-                return CoordinatorService(server, now, groups, enrollmentProvider)
+                return CoordinatorService(server, now, groups, enrollmentProvider, configuration)
             } catch (e: Exception) { groups?.close(); throw e }
         }
     }

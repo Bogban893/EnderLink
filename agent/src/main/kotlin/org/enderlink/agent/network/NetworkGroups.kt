@@ -36,7 +36,7 @@ internal class NetworkGroups(private val profileDirectory: Path = IrohProfile.de
     }
 
     fun execute(server: String, caFile: String, operation: GroupRequest.Operation, groupId: String, targetId: String,
-                name: String): NetworkGroupsSnapshot {
+                name: String, password: String = ""): NetworkGroupsSnapshot {
         if (server.isBlank()) throw IOException("Укажите координатор групп в настройках сети")
         val valid = when (operation) {
             GroupRequest.Operation.LIST -> groupId.isEmpty() && targetId.isEmpty() && name.isEmpty()
@@ -52,7 +52,7 @@ internal class NetworkGroups(private val profileDirectory: Path = IrohProfile.de
                     GroupSigner { nonce, op, group, target, title -> withProfileLock {
                         IrohProfile.open(profileDirectory).use { profile ->
                             val payload = GroupProtocol.encode(
-                                GroupRequest(op, nonce, profile.id, group, target, title))
+                                GroupRequest(op, nonce, profile.id, group, target, title, password))
                             SignedGroupRequest(profile.id,
                                 GroupProtocol.signed(payload, profile.signProof(payload)))
                         }
