@@ -12,14 +12,48 @@ import org.enderlink.network.groups.GroupChatMessage
 import org.enderlink.network.groups.GroupResult
 import org.enderlink.network.groups.GroupView
 import org.enderlink.desktop.i18n.messages
+import org.enderlink.desktop.ui.components.scroll
 import java.awt.Component
 import java.awt.Container
+import java.awt.Point
 import javax.swing.JButton
 import javax.swing.JComboBox
 import javax.swing.SwingUtilities
 import kotlin.test.*
 
 class NetworkScreenTest {
+    @Test
+    fun `background updates keep the network page scroll position and text selection`() = SwingUtilities.invokeAndWait {
+        val screen = NetworkScreen({}, {}, {}, {}, {}, {}, {}, {})
+        val page = scroll(screen.panel)
+        page.setSize(800, 500)
+        page.doLayout()
+        page.viewport.viewPosition = Point(0, 650)
+        val before = page.viewport.viewPosition.y
+        assertTrue(before > 0)
+        val settings = NetworkSettings(selectedServer = "https://server.example", hostname = "pc",
+            coordinatorUrl = "https://coordinator.example")
+        screen.showSettings(settings)
+        val network = NetworkSnapshot(1, "READY", "100.120.0.10", 0, "", settings, true, "instance")
+        screen.render(network)
+        val groups = NetworkGroupsSnapshot(settings.coordinatorUrl, "own-id", GroupResult(emptyList(), emptySet()))
+        screen.showGroups(groups)
+        screen.showChat(NetworkChatSnapshot(2, settings.coordinatorUrl, emptyList(), ""))
+        screen.showWorldOperation(WorldOperationSnapshot(3, "", "IDLE", "", "", 0, 0))
+        screen.chatHistory.select(0, 5)
+        screen.routeResults.select(0, 5)
+        screen.groupId.text = "draft-id"
+        screen.render(network.copy(sequence = 2))
+        screen.showGroups(groups)
+        screen.showChat(NetworkChatSnapshot(3, settings.coordinatorUrl, emptyList(), ""))
+        screen.showWorldOperation(WorldOperationSnapshot(4, "", "IDLE", "", "", 0, 0))
+        assertEquals(before, page.viewport.viewPosition.y)
+        assertEquals("draft-id", screen.groupId.text)
+        assertEquals(0, screen.chatHistory.selectionStart)
+        assertEquals(5, screen.chatHistory.selectionEnd)
+        assertEquals(5, screen.routeResults.selectionEnd)
+    }
+
     @Test
     fun `shared world operation can be reviewed and cancelled after opening network screen`() = SwingUtilities.invokeAndWait {
         val actions = mutableListOf<String>()

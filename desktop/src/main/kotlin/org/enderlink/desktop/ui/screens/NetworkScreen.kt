@@ -13,6 +13,8 @@ import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JPanel
 import javax.swing.JTextField
+import javax.swing.JTextArea
+import javax.swing.text.DefaultCaret
 
 internal class NetworkScreen(
     onSelectServer: () -> Unit,
@@ -41,10 +43,12 @@ internal class NetworkScreen(
     val routeResults = javax.swing.JTextArea().apply {
         isEditable = false; isOpaque = false; foreground = C.muted; lineWrap = true; wrapStyleWord = true
         font = font(12); alignmentX = 0f
+        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
     }
     val errorLabel = javax.swing.JTextArea().apply {
         isEditable = false; isOpaque = false; foreground = C.red; lineWrap = true; wrapStyleWord = true
         font = font(13); alignmentX = 0f
+        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
     }
     private val settingButtons = mutableListOf<JButton>()
     private val groupButtons = mutableListOf<JButton>()
@@ -56,17 +60,20 @@ internal class NetworkScreen(
     private var acceptedGroupIds = emptySet<String>()
     private var ownId = ""
     private var latestChat: NetworkChatSnapshot? = null
+    private var lastGroups: NetworkGroupsSnapshot? = null
     private var lastChatError = ""
     val chatInput = field()
     val chatHistory = javax.swing.JTextArea(8, 48).apply {
         isEditable = false; lineWrap = true; wrapStyleWord = true; font = font(12)
         background = C.background; foreground = C.text
+        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
     }
     private val chatStatus = label(" ", 12, C.muted)
     private var latestWorld: WorldOperationSnapshot? = null
     private val worldStatus = javax.swing.JTextArea(5, 48).apply {
         isEditable = false; lineWrap = true; wrapStyleWord = true; font = font(12)
         background = C.background; foreground = C.text
+        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
     }
     private val worldApprove = BlockButton(messages.text("vpn.worldApprove"), true).apply {
         addActionListener { latestWorld?.operationId?.let { onWorldAction("approve", it) } }
@@ -83,6 +90,7 @@ internal class NetworkScreen(
     private val groupsText = javax.swing.JTextArea(7, 48).apply {
         isEditable = false; lineWrap = true; wrapStyleWord = true; font = font(12)
         background = C.background; foreground = C.text
+        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
     }
     val connectButton = BlockButton(messages.text("vpn.connect"), true).apply { addActionListener { onConnect() } }
     val disconnectButton = BlockButton(messages.text("vpn.disconnect")).apply { addActionListener { onDisconnect() } }
@@ -91,6 +99,7 @@ internal class NetworkScreen(
     val probeResult = javax.swing.JTextArea().apply {
         isEditable = false; isOpaque = false; foreground = C.muted; lineWrap = true; wrapStyleWord = true
         font = font(13); alignmentX = 0f
+        (caret as? DefaultCaret)?.updatePolicy = DefaultCaret.NEVER_UPDATE
     }
     private var latest: NetworkSnapshot? = null
     private var busy = true
@@ -161,7 +170,7 @@ internal class NetworkScreen(
 
     fun showWorldOperation(snapshot: WorldOperationSnapshot) {
         latestWorld = snapshot
-        worldStatus.text = if (snapshot.state == "IDLE") messages.text("vpn.worldIdle") else buildString {
+        val status = if (snapshot.state == "IDLE") messages.text("vpn.worldIdle") else buildString {
             append(messages.text("vpn.worldOperation", snapshot.operationId, snapshot.kind, snapshot.state, snapshot.phase))
             if (snapshot.repository.orEmpty().isNotBlank()) append("\n").append(messages.text("vpn.worldRepository", snapshot.repository))
             if (snapshot.peerId.isNotBlank()) append("\n").append(messages.text("vpn.worldPeer", snapshot.peerId))
@@ -176,6 +185,7 @@ internal class NetworkScreen(
                 it.fileCount.toString(), it.totalBytes.toString())) }
             if (snapshot.error.isNotBlank()) append("\n").append(snapshot.error)
         }
+        worldStatus.updateText(status)
         worldApprove.isEnabled = snapshot.state == "WAITING_APPROVAL"
         worldReject.isEnabled = snapshot.state == "WAITING_APPROVAL"
         worldCancel.isEnabled = snapshot.state in setOf("RUNNING", "WAITING_APPROVAL") && snapshot.phase != "ACTIVATION"
@@ -189,6 +199,9 @@ internal class NetworkScreen(
         BlockButton(messages.text(key)).apply { groupButtons += this; addActionListener { callback(action) } }
 
     fun showGroups(snapshot: NetworkGroupsSnapshot) {
+        if (snapshot.server == lastGroups?.server && snapshot.ownId == lastGroups?.ownId &&
+            snapshot.result.groups == lastGroups?.result?.groups) return
+        lastGroups = snapshot
         val groups = snapshot.result.groups
         ownId = snapshot.ownId
         val selected = groupId.text.trim()
@@ -199,7 +212,7 @@ internal class NetworkScreen(
         groupSelector.selectedIndex = shownGroupIds.indexOf(selected).takeIf { it >= 0 }
             ?: if (groups.isEmpty()) -1 else 0
         if (groups.isEmpty()) groupId.text = ""
-        groupsText.text = messages.text("vpn.ownId", snapshot.ownId) + "\n" +
+        groupsText.updateText(messages.text("vpn.ownId", snapshot.ownId) + "\n" +
             if (groups.isEmpty()) messages.text("vpn.groupsEmpty") else groups.joinToString("\n\n") { group ->
                 val status = messages.text(if (group.accepted) "vpn.groupAccepted" else "vpn.groupInvited")
                 "${group.name} [$status]\n${group.id}\n" +
@@ -207,13 +220,13 @@ internal class NetworkScreen(
                     if (group.accepted) messages.text("vpn.groupMembers", group.members.sorted().joinToString(", ")) +
                         if (group.invited.isEmpty()) "" else "\n" + messages.text("vpn.groupPending", group.invited.sorted().joinToString(", "))
                     else ""
-            }
-        groupsText.caretPosition = 0
+            })
         renderChat()
         refreshEnabled()
     }
 
     fun clearGroups() {
+        lastGroups = null
         shownGroupIds = emptyList()
         acceptedGroupIds = emptySet()
         ownId = ""
@@ -222,7 +235,7 @@ internal class NetworkScreen(
         chatStatus.text = " "
         groupSelector.removeAllItems()
         groupId.text = ""
-        groupsText.text = messages.text("vpn.groupsEmpty")
+        groupsText.updateText(messages.text("vpn.groupsEmpty"))
         renderChat()
         refreshEnabled()
     }
@@ -245,7 +258,7 @@ internal class NetworkScreen(
 
     private fun renderChat() {
         val selected = shownGroupIds.getOrNull(groupSelector.selectedIndex)
-        chatHistory.text = if (selected == null) messages.text("vpn.chatSelectGroup")
+        val text = if (selected == null) messages.text("vpn.chatSelectGroup")
         else if (selected !in acceptedGroupIds) messages.text("vpn.chatAcceptFirst") else {
             val entries = latestChat?.messages.orEmpty().filter { it.groupId == selected }
             if (entries.isEmpty()) messages.text("vpn.chatEmpty") else entries.joinToString("\n") { message ->
@@ -253,7 +266,11 @@ internal class NetworkScreen(
                 "$sender: ${message.text}"
             }
         }
-        chatHistory.caretPosition = chatHistory.document.length
+        chatHistory.updateText(text)
+    }
+
+    private fun JTextArea.updateText(value: String) {
+        if (text != value) text = value
     }
 
     fun showSettings(settings: NetworkSettings) {
@@ -283,10 +300,10 @@ internal class NetworkScreen(
             snapshot.settings.selectedServer.isNotBlank() -> snapshot.settings.selectedServer
             else -> messages.text("vpn.defaultUnavailable")
         }
-        errorLabel.text = listOf(snapshot.error, snapshot.lanDiscoveryError.takeIf(String::isNotBlank)?.let {
+        errorLabel.updateText(listOf(snapshot.error, snapshot.lanDiscoveryError.takeIf(String::isNotBlank)?.let {
             messages.text("vpn.lanDiscoveryError", it)
-        }.orEmpty()).filter(String::isNotBlank).joinToString("\n")
-        routeResults.text = if (snapshot.state == "READY") {
+        }.orEmpty()).filter(String::isNotBlank).joinToString("\n"))
+        val routes = if (snapshot.state == "READY") {
             val identities = if (snapshot.peerIdentities.isEmpty()) "" else {
                 messages.text("vpn.peerAddresses") + "\n" +
                     snapshot.peerIdentities.take(8).joinToString("\n") { peer ->
@@ -306,17 +323,18 @@ internal class NetworkScreen(
                     if (more > 0) "\n" + messages.text("vpn.moreRoutes", more.toString()) else ""
             }
         } else " "
-        probeResult.text = snapshot.lastProbe?.let { result ->
+        routeResults.updateText(routes)
+        probeResult.updateText(snapshot.lastProbe?.let { result ->
             when (result.state) {
                 "CHECKING" -> messages.text("vpn.probeChecking", result.peer)
                 "REACHABLE" -> messages.text("vpn.probeReachable", result.peer)
                 else -> messages.text("vpn.probeFailed", result.peer, result.message)
             }
-        } ?: " "
+        } ?: " ")
         refreshEnabled()
     }
 
-    fun showError(message: String) { errorLabel.text = message }
+    fun showError(message: String) { errorLabel.updateText(message) }
     fun setBusy(value: Boolean) { busy = value; refreshEnabled() }
 
     private fun refreshEnabled() {
