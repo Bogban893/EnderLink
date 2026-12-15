@@ -16,9 +16,10 @@ Gradle устанавливать отдельно не нужно: в прое�
 
 ## Готовые релизы Desktop
 
-После слияния PR в `main` GitHub Actions проверяет и публикует Desktop в
-[Releases](https://github.com/Bogban893/EnderLink/releases) с тегом `pr-<номер PR>`.
-Скачайте `enderlink-desktop-pr-<номер PR>.zip`, распакуйте целиком и запустите
+При push в `main` GitHub Actions проверяет и публикует Desktop в
+[Releases](https://github.com/Bogban893/EnderLink/releases) с тегом `main-<SHA>`.
+При открытии или обновлении PR в `main` публикуется предварительный релиз
+`pr-<номер PR>-<SHA>`. Скачайте `enderlink-desktop-<тег>.zip`, распакуйте целиком и запустите
 `bin/desktop` в Linux или `bin/desktop.bat` в Windows внутри распакованной папки.
 Нужна установленная Java 21. В ZIP входят сетевые помощники для Windows x64 и
 Linux x64. Рядом публикуется `SHA256SUMS` для проверки архива.
