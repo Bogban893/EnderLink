@@ -18,8 +18,9 @@ desktop/build/install/desktop/bin/desktop
 На другом компьютере нужна Java 21. Для Linux необходима графическая сессия.
 
 Готовый ZIP с библиотеками и сетевыми помощниками для Windows x64 и Linux x64
-публикуется в [Releases](https://github.com/Bogban893/EnderLink/releases) после
-слияния PR в `main`. Распакуйте архив целиком и запустите `bin/desktop` или
+публикуется в [Releases](https://github.com/Bogban893/EnderLink/releases) при push
+в `main`; открытие или обновление PR в `main` создаёт предварительный релиз.
+Распакуйте архив целиком и запустите `bin/desktop` или
 `bin/desktop.bat` внутри распакованной папки. Java 21 устанавливается отдельно.
 Правила публикации и контрольные суммы описаны в
 [документации релизов](../.github/RELEASES.md).

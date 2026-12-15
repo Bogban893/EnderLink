@@ -1,0 +1,98 @@
+name: Publish Desktop release
+
+on:
+  workflow_run:
+    workflows: [Desktop release]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-publish-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    steps:
+      # Derive release metadata from GitHub, never from a PR's artifact files.
+      # This job does not check out or execute application/PR code.
+      - name: Identify release
+        id: release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const {owner, repo} = context.repo;
+            let tag;
+            let prerelease;
+            if (['push', 'workflow_dispatch'].includes(run.event) && run.head_branch === 'main' &&
+                run.head_repository?.full_name === `${owner}/${repo}`) {
+              tag = `main-${run.head_sha}`;
+              prerelease = false;
+            } else if (run.event === 'pull_request') {
+              const pulls = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
+                owner, repo, commit_sha: run.head_sha, per_page: 100,
+              });
+              const candidates = pulls.filter(p => p.base.ref === 'main' && p.head.sha === run.head_sha);
+              const source = run.pull_requests?.find(p => p.base.ref === 'main');
+              const pull = source ? candidates.find(p => p.number === source.number) :
+                candidates.length === 1 ? candidates[0] : undefined;
+              if (!pull) {
+                core.info('No current PR into main matches this build; skipping publication');
+                return;
+              }
+              tag = `pr-${pull.number}-${run.head_sha}`;
+              prerelease = true;
+            } else {
+              core.info('This event or branch is not eligible for a release');
+              return;
+            }
+            core.setOutput('tag', tag);
+            core.setOutput('prerelease', String(prerelease));
+
+      - uses: actions/download-artifact@v4
+        if: steps.release.outputs.tag != ''
+        with:
+          name: desktop-release
+          path: release-assets
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Publish GitHub release
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          PRERELEASE: ${{ steps.release.outputs.prerelease }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          cd release-assets
+          archive="enderlink-desktop-${RELEASE_TAG}.zip"
+          test -f "$archive"
+          test ! -L "$archive"
+          # Only hash the expected ZIP; never read a checksum file supplied by PR code.
+          sha256sum "$archive" > SHA256SUMS
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft'); then
+            if [ "$draft" = false ]; then
+              echo "Release $RELEASE_TAG is already published"
+              exit 0
+            fi
+          else
+            gh release create "$RELEASE_TAG" --target "$SOURCE_SHA" \
+              --title "EnderLink Desktop $RELEASE_TAG" --generate-notes \
+              --prerelease="$PRERELEASE" --latest=false --draft
+          fi
+          gh release upload "$RELEASE_TAG" "$archive" SHA256SUMS --clobber
+          latest=false
+          if [ "$PRERELEASE" = false ]; then latest=true; fi
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE" --latest="$latest"

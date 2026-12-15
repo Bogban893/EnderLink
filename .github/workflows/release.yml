@@ -1,30 +1,30 @@
 name: Desktop release
 
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: desktop-release-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
-
 env:
-  RELEASE_TAG: pr-${{ github.event.pull_request.number }}
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  RELEASE_TAG: ${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('main-{0}', github.sha) }}
 
 jobs:
   build:
-    if: github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      # Only build code already merged into main, including PRs from forks.
+      # PR code runs with read-only permissions, including PRs from forks.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
 
       - uses: actions/setup-java@v4
@@ -67,45 +67,11 @@ jobs:
           archives=(desktop/build/distributions/*.zip)
           test "${#archives[@]}" -eq 1
           cp "${archives[0]}" "release-assets/enderlink-desktop-${RELEASE_TAG}.zip"
-          cd release-assets
-          sha256sum *.zip > SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-release-${{ env.RELEASE_TAG }}
-          path: release-assets/
+          name: desktop-release
+          path: release-assets/*.zip
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
-
-  publish:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: desktop-release-${{ env.RELEASE_TAG }}
-          path: release-assets
-
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-        shell: bash
-        run: |
-          cd release-assets
-          sha256sum --check SHA256SUMS
-          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft'); then
-            if [ "$draft" = false ]; then
-              echo "Release $RELEASE_TAG is already published"
-              exit 0
-            fi
-          else
-            gh release create "$RELEASE_TAG" --target "$MERGE_SHA" \
-              --title "EnderLink Desktop $RELEASE_TAG" --generate-notes --draft
-          fi
-          gh release upload "$RELEASE_TAG" ./*.zip SHA256SUMS --clobber
-          gh release edit "$RELEASE_TAG" --draft=false
