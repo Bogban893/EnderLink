@@ -139,14 +139,16 @@ func run(ctx context.Context, c config, emit func(any) error) (result error) {
 		case <-ticker.C:
 			query, stop := context.WithTimeout(ctx, 3*time.Second)
 			current, err := lc.Status(query)
-			stop()
 			if err != nil {
+				stop()
 				return errors.New("cannot read network backend state")
 			}
+			identities := peerIdentities(query, current, c.prefix, lc.UserProfile)
+			stop()
 			if current.BackendState != "Running" || !hasIP(current.TailscaleIPs, ip) {
 				return errors.New("network identity or backend state changed; restart the helper to reconfigure the adapter")
 			}
-			if err := emit(map[string]any{"version": 1, "event": "status", "backend": current.BackendState, "peer_count": len(current.Peer), "ipv4": ip.String(), "adapter": c.Adapter, "prefix": c.IPv4Prefix, "routes": peerRoutes(current, c.prefix), "peer_identities": peerIdentities(current, c.prefix)}); err != nil {
+			if err := emit(map[string]any{"version": 1, "event": "status", "backend": current.BackendState, "peer_count": len(current.Peer), "ipv4": ip.String(), "adapter": c.Adapter, "prefix": c.IPv4Prefix, "routes": peerRoutes(current, c.prefix), "peer_identities": identities}); err != nil {
 				return err
 			}
 		}

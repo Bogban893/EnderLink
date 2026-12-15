@@ -196,11 +196,15 @@ func TestHeadscaleCompatibility(t *testing.T) {
 	for time.Now().Before(deadline) {
 		query, cancel := context.WithTimeout(context.Background(), time.Second)
 		identityStatus, statusErr := localA.Status(query)
-		cancel()
 		if statusErr != nil {
+			cancel()
 			t.Fatal(statusErr)
 		}
-		identified = peerIdentities(identityStatus, netip.MustParsePrefix("100.120.0.0/24"))
+		// Exercise delta-added peer resolution even if this particular snapshot
+		// already contains the remote account's profile.
+		identityStatus.User = nil
+		identified = peerIdentities(query, identityStatus, netip.MustParsePrefix("100.120.0.0/24"), localA.UserProfile)
+		cancel()
 		if len(identified) == 1 && identified[0]["id"] == strings.TrimPrefix(users[1], "el-") && identified[0]["ipv4"] == ipB.String() {
 			break
 		}
