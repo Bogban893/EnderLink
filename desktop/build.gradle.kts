@@ -73,6 +73,10 @@ distributions.main {
             include("windows-amd64/enderlink-network.exe", "windows-amd64/wintun.dll", "windows-amd64/licenses/**",
                 "windows-amd64/dependencies.txt", "windows-amd64/SHA256SUMS", "linux-amd64/enderlink-network",
                 "linux-amd64/licenses/**", "linux-amd64/dependencies.txt", "linux-amd64/SHA256SUMS")
+            // ZIP tasks default to 0644 even when the source binary is executable.
+            filesMatching("**/enderlink-network") {
+                permissions { unix("rwxr-xr-x") }
+            }
         }
     }
 }
