@@ -4,17 +4,24 @@ import com.formdev.flatlaf.util.SystemFileChooser
 import com.formdev.flatlaf.util.SystemFileChooser.FileNameExtensionFilter
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.desktop.ui.shortId
+import org.enderlink.minecraft.LauncherPlayerProfile
 import org.enderlink.world.PlayerProfileChoice
 import org.enderlink.world.PlayerProfileConflictException
 import java.awt.Component
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.UUID
 import javax.swing.JOptionPane
 import javax.swing.Timer
 import javax.swing.JDialog
 
 internal class DesktopDialogs(
     private val parent: Component,
+    private val selectLauncherPlayer: (List<LauncherPlayerProfile>, UUID?) -> LauncherPlayerProfile? = { profiles, current ->
+        JOptionPane.showInputDialog(parent, messages.text("player.selectPrompt"), messages.text("player.selectTitle"),
+            JOptionPane.QUESTION_MESSAGE, null, profiles.toTypedArray(),
+            profiles.firstOrNull { it.uuid == current } ?: profiles.first()) as? LauncherPlayerProfile
+    },
     private val createFileChooser: () -> SystemFileChooser = { SystemFileChooser() },
 ) {
     private var incomingDialog: JDialog? = null
@@ -60,6 +67,13 @@ internal class DesktopDialogs(
 
     fun dismissIncomingWorld() { incomingDialog?.dispose() }
 
+    fun chooseLauncherProfile(profiles: List<LauncherPlayerProfile>, current: UUID?, requireChoice: Boolean = false): LauncherPlayerProfile? =
+        when {
+            profiles.isEmpty() -> null
+            profiles.size == 1 && !requireChoice -> profiles.single()
+            else -> selectLauncherPlayer(profiles, current)
+        }
+
     fun choosePlayerProfile(conflict: PlayerProfileConflictException): PlayerProfileChoice? {
         val options = arrayOf(messages.text("player.chooseOwner"), messages.text("player.chooseLan"), messages.text("action.cancel"))
         return when (JOptionPane.showOptionDialog(parent,
@@ -87,6 +101,14 @@ internal class DesktopDialogs(
     fun chooseJar(current: String = ""): String? {
         val chooser = createFileChooser().apply {
             fileFilter = FileNameExtensionFilter(messages.text("fileChooser.jarFilter"), "jar")
+            startingDirectory(current)?.let { currentDirectory = it.toFile() }
+        }
+        return if (chooser.showOpenDialog(parent) == SystemFileChooser.APPROVE_OPTION) chooser.selectedFile.absolutePath else null
+    }
+
+    fun choosePlayerJson(current: String): String? {
+        val chooser = createFileChooser().apply {
+            fileFilter = FileNameExtensionFilter(messages.text("fileChooser.playerJsonFilter"), "json")
             startingDirectory(current)?.let { currentDirectory = it.toFile() }
         }
         return if (chooser.showOpenDialog(parent) == SystemFileChooser.APPROVE_OPTION) chooser.selectedFile.absolutePath else null

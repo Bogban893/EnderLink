@@ -1,0 +1,7 @@
+{
+  // Only manually enrolled prototype nodes in this test subnet can connect.
+  // This is one trusted test group, not the future EnderLink groups model.
+  "acls": [
+    {"action": "accept", "src": ["100.120.0.0/24"], "dst": ["100.120.0.0/24:*"]}
+  ]
+}

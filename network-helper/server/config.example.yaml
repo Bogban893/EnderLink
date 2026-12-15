@@ -1,0 +1,55 @@
+# Isolated prototype only. Set server_url and provide a valid TLS certificate.
+server_url: https://network.example.com
+listen_addr: 0.0.0.0:8443
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+noise:
+  private_key_path: /var/lib/headscale/noise.key
+prefixes:
+  v4: 100.120.0.0/24
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: true
+    region_id: 901
+    region_code: enderlink
+    region_name: EnderLink Prototype
+    verify_clients: true
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: /var/lib/headscale/derp.key
+    automatically_add_embedded_derp_region: true
+  urls: []
+  paths: []
+  auto_update_enabled: false
+disable_check_updates: true
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+tls_cert_path: /etc/headscale/certs/fullchain.pem
+tls_key_path: /etc/headscale/certs/privkey.pem
+policy:
+  mode: file
+  path: /etc/headscale/policy.hujson
+dns:
+  magic_dns: false
+  base_domain: enderlink.invalid
+  override_local_dns: false
+  nameservers:
+    global: []
+    split: {}
+  search_domains: []
+unix_socket: /var/lib/headscale/headscale.sock
+unix_socket_permission: '0600'
+log:
+  level: info
+  format: json
+logtail:
+  enabled: false
+taildrop:
+  enabled: false
+auto_update:
+  enabled: false

@@ -2,11 +2,10 @@ package org.enderlink.cli.command
 
 import org.enderlink.cli.CliOptions
 import org.enderlink.cli.console.TransferProgress
-import org.enderlink.network.iroh.IrohPurpose
+import org.enderlink.agent.network.WorldLocalOperation
 import org.enderlink.world.WorldRepository
 import org.enderlink.world.PlayerDataInspector
 import org.enderlink.world.WorldConflictException
-import org.enderlink.worldtransfer.WorldTransfer
 import org.enderlink.worldtransfer.WorldTransferPhase
 import java.nio.file.Path
 import java.nio.file.Files
@@ -44,8 +43,9 @@ class WorldCommand(
             }
             "world-publish" -> {
                 report("Подготовка версии закрытого мира...")
-                val manifest = repository.publish(Path.of(requireNotNull(options.source)))
-                report("Версия опубликована: ${manifest.versionId}")
+                val published = WorldAgentCli(report, control).local(WorldLocalOperation("PUBLISH", root.toString(),
+                    source = requireNotNull(options.source)))
+                report("Версия опубликована: ${published.versionId}")
                 report("Рабочий мир: ${repository.workingDirectory}")
                 reportPlayerData(repository)
             }
@@ -59,38 +59,46 @@ class WorldCommand(
             }
             "world-checkout" -> {
                 val id = requireNotNull(options.version)
-                repository.checkout(id)
+                WorldAgentCli(report, control).local(WorldLocalOperation("CHECKOUT", root.toString(), version = id))
                 report("Активирована версия $id: ${repository.workingDirectory}")
             }
             "world-import-owner" -> {
                 val owner = UUID.fromString(requireNotNull(options.ownerUuid))
-                val manifest = repository.importLegacyPlayer(owner)
-                report("Данные владельца $owner добавлены в новую версию ${manifest.versionId}")
+                val imported = WorldAgentCli(report, control).local(WorldLocalOperation("IMPORT_OWNER", root.toString(), owner = owner.toString()))
+                report("Данные владельца $owner добавлены в новую версию ${imported.versionId}")
                 report("Дальше отправляйте эту версию командой world-send --repository ${repository.workingDirectory.parent} без --source исходного одиночного мира")
             }
             "world-send" -> {
                 options.source?.let { source ->
                     control.protectCommit()
                     report("Подготовка версии закрытого мира...")
-                    val manifest = repository.publish(Path.of(source))
-                    report("Версия опубликована: ${manifest.versionId}")
+                    val published = WorldAgentCli(report, control).local(WorldLocalOperation("PUBLISH", root.toString(), source = source))
+                    report("Версия опубликована: ${published.versionId}")
                     reportPlayerData(repository)
                     control.allowCancellation()
                 }
-                withConnection(options, IrohPurpose.TRANSFER, report = report, control = control) { connection ->
-                    val stats = WorldTransfer.send(repository, connection, progress::update, ::reportPhase)
-                    report("Версия ${stats.versionId} подтверждена. Передано ${stats.transferredBytes} байт, использовано повторно ${stats.reusedBytes} байт.")
-                    report("Сеть → получателю: ${stats.wireSentBytes} байт (данные ${stats.transferredBytes}, метаданные и кадры ${stats.wireSentBytes - stats.transferredBytes}); ← ответы: ${stats.wireReceivedBytes} байт.")
+                val agent = WorldAgentCli(report, control)
+                val stats = when {
+                    options.networkId != null -> agent.send(root, options.networkId, options.host, options.port, progress::update, ::reportPhase)
+                    options.iroh -> agent.sendIroh(root, options.profile?.let(Path::of), requireNotNull(options.peer), options.relay,
+                        progress::update, ::reportPhase)
+                    else -> agent.sendTcp(root, requireNotNull(options.host), options.port, progress::update, ::reportPhase)
                 }
+                report("Версия ${stats.versionId} подтверждена. Передано ${stats.transferredBytes} байт, использовано повторно ${stats.reusedBytes} байт.")
+                report("Сеть → получателю: ${stats.wireSentBytes} байт (данные ${stats.transferredBytes}, метаданные и кадры ${stats.wireSentBytes - stats.transferredBytes}); ← ответы: ${stats.wireReceivedBytes} байт.")
             }
             "world-receive" -> {
                 report("Ожидание мира. Хранилище: ${repository.workingDirectory.parent}")
                 try {
-                    withConnection(options, IrohPurpose.TRANSFER, report = report, control = control) { connection ->
-                        val stats = WorldTransfer.receive(repository, connection, progress::update, phase = ::reportPhase)
-                        report("Версия ${stats.versionId} активирована: ${repository.workingDirectory}. Получено ${stats.transferredBytes} байт, использовано повторно ${stats.reusedBytes} байт.")
-                        report("Сеть ← отправитель: ${stats.wireReceivedBytes} байт; → ответы: ${stats.wireSentBytes} байт.")
+                    val agent = WorldAgentCli(report, control)
+                    val stats = when {
+                        options.networkReceive -> agent.receive(root, options.port, progress::update, ::reportPhase)
+                        options.iroh -> agent.receiveIroh(root, options.profile?.let(Path::of), options.peer,
+                            progress::update, ::reportPhase)
+                        else -> agent.receiveTcp(root, options.host, options.port, progress::update, ::reportPhase)
                     }
+                    report("Версия ${stats.versionId} активирована: ${repository.workingDirectory}. Получено ${stats.transferredBytes} байт, использовано повторно ${stats.reusedBytes} байт.")
+                    report("Сеть ← отправитель: ${stats.wireReceivedBytes} байт; → ответы: ${stats.wireSentBytes} байт.")
                 } catch (conflict: WorldConflictException) {
                     reportError("Входящая версия ${conflict.incoming} сохранена; активная ${conflict.local ?: "отсутствует"} не заменена.")
                     reportError("Если хотите продолжить входящую ветку: world-checkout --repository ${repository.workingDirectory.parent} --version ${conflict.incoming}")

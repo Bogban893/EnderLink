@@ -1,0 +1,9 @@
+{
+  "control_url": "https://network.example.com",
+  "hostname": "enderlink-pc-a",
+  "adapter": "EnderLinkTest",
+  "ipv4_prefix": "100.120.0.0/24",
+  "state_directory": "",
+  "auth_key_file": "",
+  "connect_timeout_seconds": 60
+}

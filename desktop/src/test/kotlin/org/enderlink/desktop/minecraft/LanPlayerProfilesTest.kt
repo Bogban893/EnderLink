@@ -1,6 +1,7 @@
 package org.enderlink.desktop.minecraft
 
 import org.enderlink.world.PlayerDataInspector
+import org.enderlink.minecraft.LauncherProfiles
 import org.enderlink.world.PlayerProfileChoice
 import org.enderlink.world.PlayerProfileConflictException
 import org.enderlink.world.WorldRepository
@@ -8,11 +9,11 @@ import org.enderlink.world.WorldManifest
 import org.enderlink.world.WorldObjectRef
 import org.enderlink.world.WorldScanner
 import org.enderlink.desktop.transfer.DesktopOperations
-import org.enderlink.desktop.transfer.Route
 import org.enderlink.desktop.transfer.TransferTarget
 import org.enderlink.desktop.i18n.messages
 import org.enderlink.worldtransfer.WorldTransferStats
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.api.Timeout
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
@@ -39,20 +40,132 @@ class LanPlayerProfilesTest {
     private val guestB = PlayerDataInspector.offlineUuid("PlayerB")
 
     @Test
+    @Timeout(45)
+    fun `modern world repeatedly returns over TCP to the same saves with both inventories intact`() = tcpRoundTrip(true)
+
+    @Test
+    @Timeout(45)
+    fun `legacy world repeatedly returns over TCP to the same saves with both inventories intact`() = tcpRoundTrip(false)
+
+    private fun tcpRoundTrip(modern: Boolean) {
+        data class Player(val repo: WorldRepository, val saves: Path, val owner: UUID, val guest: UUID) {
+            val world: Path get() = saves.resolve("World")
+        }
+        val a = Player(WorldRepository(root.resolve("repository-a")), root.resolve("minecraft-a/saves"), hostA, guestA)
+        val b = Player(WorldRepository(root.resolve("repository-b")), root.resolve("minecraft-b/saves"), hostB, guestB)
+        Files.createDirectories(a.world)
+        writeLevel(a.world, modern, hostA, "minecraft:diamond")
+        writeProfile(a.world, modern, hostA, "minecraft:diamond")
+        writeProfile(a.world, modern, guestB, "minecraft:emerald")
+        val sender = DesktopOperations()
+        val receiver = DesktopOperations()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            fun transfer(from: Player, to: Player, publish: Boolean = true): WorldTransferStats {
+                val port = ServerSocket(0).use { it.localPort }
+                val waiting = CountDownLatch(1)
+                sender.begin()
+                receiver.begin()
+                val incoming = executor.submit<WorldTransferStats> {
+                    val received = receiver.receive(to.repo, TransferTarget(port = port),
+                        { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> })
+                    MinecraftSaves.install(to.repo, to.saves, "World", received.parentFingerprint, to.owner, to.guest)
+                    received
+                }
+                assertTrue(waiting.await(5, TimeUnit.SECONDS))
+                val sent = sender.send(from.repo, from.world.takeIf { publish },
+                    TransferTarget(host = "127.0.0.1", port = port), {}, { _, _ -> },
+                    from.owner, from.guest, from.saves)
+                assertEquals(sent.versionId, incoming.get(5, TimeUnit.SECONDS).versionId)
+                assertEquals(from.repo.current()?.worldId, to.repo.current()?.worldId)
+                assertEquals(ManagedSaveState.UNCHANGED, MinecraftSaves.inspectManaged(from.repo, from.saves).single().state)
+                assertEquals(ManagedSaveState.UNCHANGED, MinecraftSaves.inspectManaged(to.repo, to.saves).single().state)
+                assertTrue(Files.notExists(to.saves.resolve(".enderlink-sync/World.properties")))
+                return sent
+            }
+
+            val aItems = listOf("minecraft:diamond", "minecraft:gold_ingot", "minecraft:netherite_ingot")
+            val bItems = listOf("minecraft:iron_ingot", "minecraft:copper_ingot", "minecraft:redstone")
+            val aGuestItems = listOf("minecraft:gold_ingot", "minecraft:emerald", "minecraft:lapis_lazuli")
+            var expectedB = "minecraft:emerald"
+            var worldId: String? = null
+            repeat(3) { cycle ->
+                writeLevel(a.world, modern, hostA, aItems[cycle])
+                writeProfile(a.world, modern, hostA, aItems[cycle])
+                transfer(a, b)
+                if (worldId == null) worldId = a.repo.current()?.worldId
+                assertEquals(worldId, a.repo.current()?.worldId)
+                assertProfile(b.world, modern, hostB, expectedB)
+                assertProfile(b.world, modern, guestA, aItems[cycle])
+                assertEquals(0, transfer(a, b, publish = false).transferredBytes)
+
+                writeLevel(b.world, modern, hostB, bItems[cycle])
+                writeProfile(b.world, modern, hostB, bItems[cycle])
+                writeProfile(b.world, modern, guestA, aGuestItems[cycle])
+                transfer(b, a)
+                assertProfile(a.world, modern, hostA, aGuestItems[cycle])
+                assertProfile(a.world, modern, guestB, bItems[cycle])
+                expectedB = bItems[cycle]
+            }
+            assertTrue(a.repo.versions().size >= 6)
+            assertTrue(b.repo.versions().size >= 6)
+            a.repo.verifyCurrent()
+            b.repo.verifyCurrent()
+        } finally {
+            sender.cancel()
+            receiver.cancel()
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun `modern world preserves both players across host and guest roles`() = roundTrip(modern = true)
 
     @Test
     fun `legacy world preserves both players across host and guest roles`() = roundTrip(modern = false)
 
+    @Test
+    fun `local unregistered launcher profiles preserve inventories when the world returns to its host`() {
+        val accounts = Files.writeString(root.resolve("TlauncherProfiles.json"), """
+            {"accounts":{
+              "a":{"type":"FREE","displayName":"PlayerA","uuid":"${hostA.toString().replace("-", "")}"},
+              "b":{"type":"FREE","displayName":"PlayerB","uuid":"$hostB"}
+            }}
+        """.trimIndent())
+        val profiles = LauncherProfiles.read(accounts).associateBy { it.name }
+        val a = profiles.getValue("PlayerA")
+        val b = profiles.getValue("PlayerB")
+        val source = Files.createDirectory(root.resolve("local-source"))
+        writeLevel(source, true, a.uuid, "minecraft:diamond")
+        writeProfile(source, true, a.uuid, "minecraft:diamond")
+        writeProfile(source, true, guestB, "minecraft:emerald")
+        val repo = WorldRepository(root.resolve("local-repository"))
+        repo.publishSingleplayer(source, a.uuid, PlayerDataInspector.offlineUuid(a.name))
+        val atB = MinecraftSaves.install(repo, root.resolve("local-saves-b"), "World",
+            owner = b.uuid, guest = PlayerDataInspector.offlineUuid(b.name)).directory
+        assertProfile(atB, true, b.uuid, "minecraft:emerald")
+        writeLevel(atB, true, b.uuid, "minecraft:iron_ingot")
+        writeProfile(atB, true, b.uuid, "minecraft:iron_ingot")
+        writeProfile(atB, true, guestA, "minecraft:gold_ingot")
+        repo.publishSingleplayer(atB, b.uuid, PlayerDataInspector.offlineUuid(b.name))
+        val atA = MinecraftSaves.install(repo, root.resolve("local-saves-a"), "World",
+            owner = a.uuid, guest = PlayerDataInspector.offlineUuid(a.name)).directory
+        assertProfile(atA, true, a.uuid, "minecraft:gold_ingot")
+        assertProfile(atA, true, guestB, "minecraft:iron_ingot")
+        assertProfile(source, true, a.uuid, "minecraft:diamond")
+        repo.verifyCurrent()
+    }
+
     private fun roundTrip(modern: Boolean) {
-        val source = Files.createDirectory(root.resolve("source"))
+        val source = Files.createDirectories(root.resolve("initial-saves/source"))
         writeLevel(source, modern, hostA, "minecraft:diamond")
         writeProfile(source, modern, hostA, "minecraft:diamond")
         writeProfile(source, modern, guestA, "minecraft:apple")
         writeProfile(source, modern, guestB, "minecraft:emerald")
         val originalLevel = Files.readAllBytes(source.resolve("level.dat"))
         val repo = WorldRepository(root.resolve("repository"))
-        val first = repo.publishSingleplayer(source, hostA, guestA)
+        val first = MinecraftSaves.publish(repo, source, source.parent, hostA, guestA)
         assertProfile(repo.workingDirectory, modern, guestA, "minecraft:diamond")
         assertProfile(source, modern, guestA, "minecraft:apple")
         assertContentEquals(originalLevel, Files.readAllBytes(source.resolve("level.dat")))
@@ -63,7 +176,7 @@ class LanPlayerProfilesTest {
         writeLevel(saveB, modern, hostB, "minecraft:iron_ingot")
         writeProfile(saveB, modern, hostB, "minecraft:iron_ingot")
         writeProfile(saveB, modern, guestA, "minecraft:gold_ingot")
-        val second = repo.publishSingleplayer(saveB, hostB, guestB)
+        val second = MinecraftSaves.publish(repo, saveB, saveB.parent, hostB, guestB)
         assertEquals(first.versionId, second.parentVersionId)
         assertProfile(repo.workingDirectory, modern, guestB, "minecraft:iron_ingot")
         assertProfile(repo.workingDirectory, modern, guestA, "minecraft:gold_ingot")
@@ -74,9 +187,9 @@ class LanPlayerProfilesTest {
         writeLevel(saveA, modern, hostA, "minecraft:netherite_ingot")
         writeProfile(saveA, modern, hostA, "minecraft:netherite_ingot")
         writeProfile(saveA, modern, guestB, "minecraft:copper_ingot")
-        repo.publishSingleplayer(saveA, hostA, guestA)
+        MinecraftSaves.publish(repo, saveA, saveA.parent, hostA, guestA)
         assertProfile(repo.workingDirectory, modern, guestA, "minecraft:netherite_ingot")
-        val nextB = MinecraftSaves.install(repo, root.resolve("next-saves-b"), "World", owner = hostB, guest = guestB).directory
+        val nextB = MinecraftSaves.install(repo, root.resolve("saves-b"), "World", owner = hostB, guest = guestB).directory
         assertProfile(nextB, modern, hostB, "minecraft:copper_ingot")
         assertContentEquals(originalLevel, Files.readAllBytes(source.resolve("level.dat")))
         repo.verifyCurrent()
@@ -346,13 +459,13 @@ class LanPlayerProfilesTest {
         val executor = Executors.newSingleThreadExecutor()
         try {
             val incoming = executor.submit<WorldTransferStats> {
-                DesktopOperations(root.resolve("receiver-profile")).receive(receiver,
-                    TransferTarget(Route.LOCAL, port = port),
+                DesktopOperations().receive(receiver,
+                    TransferTarget(port = port),
                     { if (it == messages.text("transfer.waiting", port.toString())) waiting.countDown() }, { _, _ -> })
             }
             assertTrue(waiting.await(5, TimeUnit.SECONDS))
-            DesktopOperations(root.resolve("sender-profile")).send(sender, null,
-                TransferTarget(Route.LOCAL, host = "127.0.0.1", port = port), {}, { _, _ -> }, hostB, guestB)
+            DesktopOperations().send(sender, null,
+                TransferTarget(host = "127.0.0.1", port = port), {}, { _, _ -> }, hostB, guestB)
             assertEquals(sender.current()?.versionId, incoming.get(5, TimeUnit.SECONDS).versionId)
             assertEquals(first.versionId, sender.current()?.parentVersionId)
             assertProfile(receiver.workingDirectory, true, guestB, "minecraft:emerald")

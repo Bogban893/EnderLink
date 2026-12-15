@@ -11,6 +11,7 @@ internal class NavigationIcon(private val page: String) : Icon {
         "send" -> listOf("   X ", "  XX ", "XXXXX", "  XX ", "   X ")
         "receive" -> listOf(" X   ", " XX  ", "XXXXX", " XX  ", " X   ")
         "server" -> listOf("XXXXX", "X   X", "X X X", "X   X", "XXXXX")
+        "network" -> listOf(" XXX ", "X   X", " XXX ", "  X  ", " XXX ")
         else -> listOf(" X X ", " X X ", "XXXXX", "X X X", "X X X")
     }
 

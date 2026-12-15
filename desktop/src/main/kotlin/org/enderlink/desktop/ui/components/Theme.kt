@@ -23,6 +23,7 @@ import javax.swing.JTextField
 import javax.swing.border.EmptyBorder
 import javax.swing.plaf.basic.BasicScrollBarUI
 import javax.swing.plaf.basic.BasicComboBoxUI
+import kotlin.math.ceil
 
 internal object C {
     val background = Color(17, 15, 25)
@@ -186,7 +187,7 @@ internal class PixelScene : JComponent() {
         val g = graphics.create() as Graphics2D
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_OFF)
         g.scale(UiScale.factor.toDouble(), UiScale.factor.toDouble())
-        val w = (width / UiScale.factor).toInt(); val h = (height / UiScale.factor).toInt()
+        val w = ceil(width / UiScale.factor.toDouble()).toInt(); val h = ceil(height / UiScale.factor.toDouble()).toInt()
         if (w <= 0 || h <= 0) { g.dispose(); return }
         g.color = Color(25, 18, 40); g.fillRect(0, 0, w, h)
         g.color = Color(35, 25, 55); g.fillRect(0, 72, w, h - 72)
@@ -214,7 +215,6 @@ internal class PixelScene : JComponent() {
             g.fillRect(px - 16 + (i * 31 % 47), 57 + (i * 37 % 68), 3, 3)
         }
         g.color = C.greenDark; g.fillRect(px - 40, 141, 94, 4)
-        g.color = Color(17, 15, 25); g.fillRect(0, h - 12, w, 12)
         g.color = C.text
         g.font = Font("Dialog", Font.BOLD, 26)
         g.drawString(messages.text("brand.sceneTitle"), 28, 86)

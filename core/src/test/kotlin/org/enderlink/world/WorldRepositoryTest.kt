@@ -15,6 +15,23 @@ class WorldRepositoryTest {
     @TempDir lateinit var root: Path
 
     @Test
+    fun `publishing and caching reject a save that contains the repository`() {
+        val source = Files.createDirectory(root.resolve("save"))
+        Files.writeString(source.resolve("level.dat"), "closed world")
+        val repository = WorldRepository(source.resolve("enderlink-repository"))
+        assertFailsWith<IOException> { repository.publish(source) }
+        assertFailsWith<IOException> { repository.cacheObjectsFrom(source) }
+        assertFailsWith<IOException> { repository.publish(source.resolve("enderlink-repository")) }
+        assertFailsWith<IOException> { repository.publish(source.resolve("enderlink-repository/.enderlink")) }
+        assertEquals(null, repository.current())
+        assertTrue(repository.versions().isEmpty())
+
+        Files.createDirectories(repository.workingDirectory)
+        Files.writeString(repository.workingDirectory.resolve("level.dat"), "working world")
+        assertEquals(repository.publish(repository.workingDirectory), repository.current())
+    }
+
+    @Test
     fun `known versions include unactivated manifests without activating them`() {
         val (a, b) = prepare()
         val first = b.current()!!

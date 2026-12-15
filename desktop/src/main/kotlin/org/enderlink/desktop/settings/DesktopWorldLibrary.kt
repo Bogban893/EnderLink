@@ -1,6 +1,7 @@
 package org.enderlink.desktop.settings
 
 import org.enderlink.desktop.i18n.messages
+import org.enderlink.desktop.minecraft.MinecraftSaves
 import org.enderlink.world.WorldRepository
 import java.io.IOException
 import java.nio.file.Files
@@ -59,6 +60,18 @@ internal class DesktopWorldLibrary(private val root: Path) {
                 Files.isDirectory(it.resolve(".enderlink"), NOFOLLOW_LINKS) }
                 .sorted().toList()
         }
+    }
+
+    /** Reuses an already imported/installed copy instead of creating a second history for its path. */
+    fun repositoryForSave(source: Path, additionalRepositories: List<Path> = emptyList()): Path? {
+        val origin = source.toAbsolutePath().normalize()
+        val candidates = (repositories() + additionalRepositories.map { it.toAbsolutePath().normalize() }).distinct()
+        val matches = candidates.filter { path ->
+            Files.isDirectory(path.resolve(".enderlink"), NOFOLLOW_LINKS) &&
+                MinecraftSaves.tracks(WorldRepository(path), origin.parent, origin.fileName.toString())
+        }
+        if (matches.size > 1) throw IOException(messages.text("library.multipleForSave", origin))
+        return matches.singleOrNull()
     }
 
     /** Copies managed repositories to another location and verifies the active versions before switching callers. */

@@ -1,0 +1,111 @@
+name: Desktop release
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: pr-${{ github.event.pull_request.number }}
+
+jobs:
+  build:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # Only build code already merged into main, including PRs from forks.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: network-helper/go.mod
+          cache-dependency-path: network-helper/go.sum
+
+      - name: Test network helper
+        working-directory: network-helper
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Test and package Desktop
+        run: ./gradlew :core:test :agent:test :desktop:test :desktop:releaseDist --no-daemon --console=plain
+
+      - name: Check Linux executable permissions in ZIP
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          archive, = Path('desktop/build/distributions').glob('*.zip')
+          with ZipFile(archive) as zip:
+              for suffix in ('/bin/desktop', '/network-helper/linux-amd64/enderlink-network'):
+                  entry, = (item for item in zip.infolist() if item.filename.endswith(suffix))
+                  if not (entry.external_attr >> 16) & 0o111:
+                      raise SystemExit(f'Missing executable permission: {entry.filename}')
+          PY
+
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          mkdir release-assets
+          archives=(desktop/build/distributions/*.zip)
+          test "${#archives[@]}" -eq 1
+          cp "${archives[0]}" "release-assets/enderlink-desktop-${RELEASE_TAG}.zip"
+          cd release-assets
+          sha256sum *.zip > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release-${{ env.RELEASE_TAG }}
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-release-${{ env.RELEASE_TAG }}
+          path: release-assets
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum --check SHA256SUMS
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft'); then
+            if [ "$draft" = false ]; then
+              echo "Release $RELEASE_TAG is already published"
+              exit 0
+            fi
+          else
+            gh release create "$RELEASE_TAG" --target "$MERGE_SHA" \
+              --title "EnderLink Desktop $RELEASE_TAG" --generate-notes --draft
+          fi
+          gh release upload "$RELEASE_TAG" ./*.zip SHA256SUMS --clobber
+          gh release edit "$RELEASE_TAG" --draft=false

@@ -13,6 +13,10 @@ class CliArgumentsTest {
         assertEquals(true, parseArguments(arrayOf("world-receive", "--repository", "repo", "--iroh")).iroh)
         assertEquals("friend", parseArguments(arrayOf("world-send", "--repository", "repo", "--peer", "friend")).peer)
         assertEquals("saves/world", parseArguments(arrayOf("world-send", "--repository", "repo", "--source", "saves/world", "--peer", "friend")).source)
+        assertEquals("friend-id", parseArguments(arrayOf("world-send", "--repository", "repo", "--network-id", "friend-id")).networkId)
+        assertEquals(true, parseArguments(arrayOf("world-receive", "--repository", "repo", "--network")).networkReceive)
+        assertFailsWith<IllegalArgumentException> { parseArguments(arrayOf("world-receive", "--repository", "repo", "--network", "--iroh")) }
+        assertFailsWith<IllegalArgumentException> { parseArguments(arrayOf("world-send", "--repository", "repo", "--network-id", "friend-id", "--peer", "friend")) }
         assertFailsWith<IllegalArgumentException> { parseArguments(arrayOf("world-receive", "--repository", "repo", "--source", "world")) }
         assertEquals("sha256:id", parseArguments(arrayOf("world-checkout", "--repository", "repo", "--version", "sha256:id")).version)
         assertEquals("123e4567-e89b-12d3-a456-426614174000", parseArguments(arrayOf("world-import-owner", "--repository", "repo", "--owner-uuid", "123e4567-e89b-12d3-a456-426614174000")).ownerUuid)

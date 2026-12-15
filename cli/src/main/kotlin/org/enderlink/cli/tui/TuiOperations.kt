@@ -17,6 +17,9 @@ internal class TuiOperations(
         if (command == "world-publish" || command == "world-send" && "--source" in args) {
             require(args.remove("--closed")) { "Закройте мир Minecraft или остановите сервер и добавьте --closed." }
         }
+        require(command != "world-receive" || "--network" !in args) {
+            "Подтверждение входящего мира через встроенную сеть доступно в обычной CLI-команде или Desktop."
+        }
         if ("--repository" !in args) {
             requireNotNull(repository) { "Выберите repository <путь> или укажите --repository <путь>." }
             args += listOf("--repository", repository.toString())

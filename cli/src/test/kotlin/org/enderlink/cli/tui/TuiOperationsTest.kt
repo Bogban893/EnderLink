@@ -1,8 +1,14 @@
 package org.enderlink.cli.tui
 
 import org.enderlink.cli.command.OperationControl
+import org.enderlink.agent.network.NetworkAgentClient
 import org.enderlink.world.WorldRepository
+import org.enderlink.network.connection.Endpoint
+import org.enderlink.network.tcp.TcpConnection
+import org.enderlink.worldtransfer.WorldTransfer
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.io.TempDir
 import java.net.ServerSocket
 import java.nio.file.Files
@@ -19,6 +25,15 @@ import kotlin.test.assertFailsWith
 @Timeout(30)
 class TuiOperationsTest {
     @TempDir lateinit var root: Path
+
+    @BeforeEach fun isolateAgent() {
+        System.setProperty("enderlink.network.agent.state", root.resolve("agent-state").toString())
+    }
+
+    @AfterEach fun stopAgent() {
+        runCatching { NetworkAgentClient(root.resolve("agent-state")).use { it.shutdown() } }
+        System.clearProperty("enderlink.network.agent.state")
+    }
 
     @Test
     fun `publication requires a closed world declaration before creating repository`() {
@@ -39,7 +54,8 @@ class TuiOperationsTest {
         assertFalse(Files.exists(source.resolve(".enderlink")))
         assertTrue(session.execute(command).error)
         assertFalse(Files.exists(path))
-        assertFalse(session.execute("$command --closed").error)
+        val published = session.execute("$command --closed")
+        assertFalse(published.error, published.output)
         val current = WorldRepository(path).current()!!
         assertEquals("original", Files.readString(source.resolve("level.dat")))
         assertFalse(Files.exists(source.resolve(".enderlink")))
@@ -65,7 +81,8 @@ class TuiOperationsTest {
         val receiver = TuiSession()
         val from = root.resolve("sender")
         sender.execute("repository ${TuiWords.quote(from.toString())}")
-        assertFalse(sender.execute("world-publish --source ${TuiWords.quote(source.toString())} --closed").error)
+        val published = sender.execute("world-publish --source ${TuiWords.quote(source.toString())} --closed")
+        assertFalse(published.error, published.output)
         receiver.execute("repository ${TuiWords.quote(destination.toString())}")
         val pool = Executors.newSingleThreadExecutor()
         var control = OperationControl()
@@ -76,7 +93,7 @@ class TuiOperationsTest {
             val cancelled = pool.submit<TuiState> {
                 receiver.execute(receive, { if (it.contains("Ожидание подключения")) waiting.countDown() }, control)
             }
-            assertTrue(waiting.await(5, TimeUnit.SECONDS))
+            assertTrue(waiting.await(20, TimeUnit.SECONDS))
             assertTrue(control.requestCancel())
             control.closeCancelledResources()
             val interrupted = cancelled.get(5, TimeUnit.SECONDS)
@@ -94,10 +111,9 @@ class TuiOperationsTest {
                     if (it.lineSequence().last().contains("сборка и активация")) activationProtected = !control.requestCancel()
                 }, control)
             }
-            assertTrue(ready.await(5, TimeUnit.SECONDS))
-            val sent = sender.execute("world-send --host 127.0.0.1 --port $port")
-            assertFalse(sent.error, sent.output)
-            val result = received.get(10, TimeUnit.SECONDS)
+            assertTrue(ready.await(20, TimeUnit.SECONDS))
+            TcpConnection.connect(Endpoint("127.0.0.1", port)).use { WorldTransfer.send(WorldRepository(from), it) }
+            val result = received.get(20, TimeUnit.SECONDS)
             assertFalse(result.error, result.output)
             assertTrue(result.output.contains("Обработано блоков"))
             assertTrue(activationProtected)

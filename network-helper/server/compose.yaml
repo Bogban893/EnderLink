@@ -1,0 +1,21 @@
+services:
+  headscale:
+    image: headscale/headscale:0.29.8
+    command: serve
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'headscale', 'health']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    ports:
+      - '443:8443/tcp'
+      - '3478:3478/udp'
+    volumes:
+      - ./config.yaml:/etc/headscale/config.yaml:ro
+      - ./policy.hujson:/etc/headscale/policy.hujson:ro
+      - ./certs:/etc/headscale/certs:ro
+      - headscale-state:/var/lib/headscale
+volumes:
+  headscale-state:

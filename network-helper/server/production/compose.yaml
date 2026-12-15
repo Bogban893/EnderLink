@@ -1,0 +1,37 @@
+# Linux server only. Copy config.yaml.template to config.yaml and fill in domains.
+# Caddy terminates public HTTPS on the host; both JVM and Headscale listen on loopback.
+services:
+  headscale:
+    image: headscale/headscale:0.29.8
+    command: serve
+    network_mode: host
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'headscale', 'health']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    volumes:
+      - ./config.yaml:/etc/headscale/config.yaml:ro
+      - ./state:/var/lib/headscale
+  coordinator:
+    image: eclipse-temurin:21-jre
+    command: /opt/enderlink/coordinator/bin/coordinator
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      headscale:
+        condition: service_healthy
+    environment:
+      ENDERLINK_COORDINATOR_PORT: '28770'
+      ENDERLINK_COORDINATOR_GROUPS_FILE: /var/lib/headscale/groups.dat
+      ENDERLINK_HEADSCALE_BINARY: /usr/local/bin/headscale
+      ENDERLINK_HEADSCALE_CONFIG: /etc/headscale/config.yaml
+      ENDERLINK_NETWORK_CONTROL_URL: https://NETWORK_DOMAIN
+      ENDERLINK_NETWORK_IPV4_PREFIX: 100.120.0.0/24
+    volumes:
+      - ./config.yaml:/etc/headscale/config.yaml:ro
+      - ./state:/var/lib/headscale
+      - ./headscale:/usr/local/bin/headscale:ro
+      - ./coordinator-install:/opt/enderlink/coordinator:ro

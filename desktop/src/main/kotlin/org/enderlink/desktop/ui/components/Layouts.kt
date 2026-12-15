@@ -38,5 +38,8 @@ internal fun scroll(panel: JPanel): JScrollPane = JScrollPane(panel).apply {
     verticalScrollBar.unitIncrement = 18
     verticalScrollBar.setUI(DarkScrollBarUI())
     verticalScrollBar.preferredSize = Dimension(9, 0)
-    horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_NEVER
+    horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED
+    horizontalScrollBar.unitIncrement = 18
+    horizontalScrollBar.setUI(DarkScrollBarUI())
+    horizontalScrollBar.preferredSize = Dimension(0, 9)
 }

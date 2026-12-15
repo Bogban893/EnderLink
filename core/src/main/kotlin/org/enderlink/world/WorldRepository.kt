@@ -104,7 +104,10 @@ class WorldRepository internal constructor(base: Path, private val objectOutput:
     }
 
     /** Публикация закрытого мира. При публикации рабочего каталога игра уже могла изменить его байты. */
-    fun publish(source: Path, worldId: String? = null): WorldManifest = locked { publishLocked(source, worldId) }
+    fun publish(source: Path, worldId: String? = null): WorldManifest = locked {
+        requireSafeSource(source)
+        publishLocked(source, worldId)
+    }
 
     /** Publishes a closed save, optionally synchronizing the owner's explicitly linked LAN guest profile in a private copy. */
     fun publishSingleplayer(source: Path, owner: UUID, guest: UUID? = null): WorldManifest = locked {
@@ -155,6 +158,7 @@ class WorldRepository internal constructor(base: Path, private val objectOutput:
 
     /** Saves blocks from an existing local Minecraft world without making it the active version. */
     fun cacheObjectsFrom(source: Path): Int = locked {
+        requireSafeSource(source)
         val directory = source.toAbsolutePath().normalize()
         val scanned = WorldScanner.scan(directory, WorldManifest.newWorldId())
         var added = 0
@@ -173,6 +177,16 @@ class WorldRepository internal constructor(base: Path, private val objectOutput:
             }
         }
         added
+    }
+
+    /** The repository may be nested below a save, but scanning that save would read our own changing metadata. */
+    private fun requireSafeSource(source: Path) {
+        val actualSource = source.toAbsolutePath().normalize().toRealPath()
+        val actualRoot = root.toRealPath()
+        val actualWork = if (Files.isDirectory(work, NOFOLLOW_LINKS)) work.toRealPath() else work
+        val workingCopy = actualSource == actualWork && actualWork.startsWith(actualRoot) && !Files.isSymbolicLink(work)
+        if (!workingCopy && (actualSource.startsWith(actualRoot) || actualRoot.startsWith(actualSource)))
+            throw IOException("Исходный мир и хранилище EnderLink не должны пересекаться; допустим только рабочий каталог world")
     }
 
     /** One-time migration of an old singleplayer owner into the server's UUID file. */
